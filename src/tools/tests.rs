@@ -255,6 +255,11 @@ async fn repo_map_and_find_references_tools_work() {
         "pub struct Thing {\n    pub x: u32,\n}\n\nimpl Thing {\n    pub fn make() -> Self {\n        Self { x: 1 }\n    }\n}\n",
     )
     .unwrap();
+    std::fs::write(
+        dir.path().join("t_test.rs"),
+        "pub fn t() {}\n\n#[cfg(test)]\nmod tests {\n    fn inner() {}\n}\n",
+    )
+    .unwrap();
     let cfg = config(dir.path());
 
     let out = execute("repo_map", "{}", &cfg).await;
@@ -275,6 +280,13 @@ async fn repo_map_and_find_references_tools_work() {
     assert!(out.contains("'symbol' is empty"), "{out}");
     let out = execute("repo_map", r#"{"subdir": "../outside"}"#, &cfg).await;
     assert!(out.starts_with("Error:"), "{out}");
+
+    // Test code is excluded by default and included on request.
+    let out = execute("repo_map", "{}", &cfg).await;
+    assert!(!out.contains("t_test.rs"), "{out}");
+    let out = execute("repo_map", r#"{"include_tests": true}"#, &cfg).await;
+    assert!(out.contains("== t_test.rs =="), "{out}");
+    assert!(out.contains("mod tests L4-L6"), "{out}");
 }
 
 #[tokio::test]

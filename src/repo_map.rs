@@ -21,18 +21,28 @@ use syn::visit::{self, Visit};
 /// one line per item — `{summary} L<start>-L<end>[ [doc L<a>-L<b>]]` — with
 /// exact 1-based line spans. `max_entries` caps the total number of entry
 /// lines (headers are free); when the cap is hit, a truncation note is
-/// appended and the walk stops.
-pub fn build_repo_map(root: &Path, subdir: &Path, max_entries: usize) -> Result<String, String> {
+/// appended and the walk stops. When `include_tests` is false, test code is
+/// skipped: standalone test files/directories (`tests/`, `tests.rs`,
+/// `*_test.rs`, `*_tests.rs`) and `#[cfg(test)]` items.
+pub fn build_repo_map(
+    root: &Path,
+    subdir: &Path,
+    max_entries: usize,
+    include_tests: bool,
+) -> Result<String, String> {
     let (root, subdir) = validate_paths(root, subdir)?;
     let files = walk_files(&root, &subdir)?;
     let mut out = String::new();
     let mut used = 0usize;
     for path in &files {
+        if !include_tests && is_test_path(rel_of(&root, path)) {
+            continue;
+        }
         let Some(text) = read_text(path) else {
             continue;
         };
         let block = match path.extension().and_then(|e| e.to_str()) {
-            Some(ext) if ext.eq_ignore_ascii_case("rs") => map_rust_file(&text),
+            Some(ext) if ext.eq_ignore_ascii_case("rs") => map_rust_file(&text, include_tests),
             _ => map_non_rust_file(path, &text),
         };
         let Some(mut lines) = block else {
@@ -160,6 +170,17 @@ fn rel_of<'a>(root: &'a Path, path: &'a Path) -> &'a Path {
     path.strip_prefix(root).unwrap_or(path)
 }
 
+/// Whether `rel` (relative to the root) is a standalone test file or lives
+/// under a `tests/` directory: `tests/…`, `tests.rs`, `*_test.rs`,
+/// `*_tests.rs`.
+fn is_test_path(rel: &Path) -> bool {
+    let in_tests_dir = rel
+        .parent()
+        .is_some_and(|p| p.components().any(|c| c.as_os_str() == "tests"));
+    let name = rel.file_name().and_then(|f| f.to_str()).unwrap_or("");
+    in_tests_dir || name == "tests.rs" || name.ends_with("_test.rs") || name.ends_with("_tests.rs")
+}
+
 /// Read a file as text, rejecting missing files and binaries (NUL bytes).
 fn read_text(path: &Path) -> Option<String> {
     let bytes = std::fs::read(path).ok()?;
@@ -174,21 +195,33 @@ fn read_text(path: &Path) -> Option<String> {
 // ---------------------------------------------------------------------------
 
 /// Extract the entry lines for one Rust file: top-level items plus members
-/// of `impl`/`trait` blocks. `None` when the file does not parse or has no
-/// mappable items.
-fn map_rust_file(text: &str) -> Option<Vec<String>> {
+/// of `impl`/`trait` blocks and inline `mod` blocks. When `include_tests`
+/// is false, `#[cfg(test)]` items are skipped. `None` when the file does
+/// not parse or has no mappable items.
+fn map_rust_file(text: &str, include_tests: bool) -> Option<Vec<String>> {
     let file = syn::parse_file(text).ok()?;
     let starts = line_starts(text);
     let mut lines = Vec::new();
     for item in &file.items {
-        push_item(item, text, &starts, 0, &mut lines);
+        push_item(item, text, &starts, 0, include_tests, &mut lines);
     }
     (!lines.is_empty()).then_some(lines)
 }
 
-/// Append the entry line for one top-level item (and, for `impl`/`trait`,
-/// the lines of its methods and associated items, indented) to `out`.
-fn push_item(item: &syn::Item, text: &str, starts: &[usize], indent: usize, out: &mut Vec<String>) {
+/// Append the entry line for one item (and, for `impl`/`trait` blocks and
+/// inline `mod` blocks, the lines of their members, indented) to `out`.
+/// `#[cfg(test)]` items are skipped unless `include_tests` is set.
+fn push_item(
+    item: &syn::Item,
+    text: &str,
+    starts: &[usize],
+    indent: usize,
+    include_tests: bool,
+    out: &mut Vec<String>,
+) {
+    if !include_tests && is_cfg_test(item_attrs(item)) {
+        return;
+    }
     let entry = match item_entry(item, text, starts) {
         Some(e) => e,
         None => return,
@@ -203,6 +236,13 @@ fn push_item(item: &syn::Item, text: &str, starts: &[usize], indent: usize, out:
         syn::Item::Trait(t) => {
             for member in &t.items {
                 push_trait_member(member, text, starts, indent + 1, out);
+            }
+        }
+        syn::Item::Mod(m) => {
+            if let Some((_, items)) = &m.content {
+                for item in items {
+                    push_item(item, text, starts, indent + 1, include_tests, out);
+                }
             }
         }
         _ => {}
@@ -517,6 +557,18 @@ fn item_attrs(item: &syn::Item) -> &[syn::Attribute] {
         syn::Item::Fn(f) => &f.attrs,
         _ => &[],
     }
+}
+
+/// Whether the attributes mark the item as test-only (`#[cfg(test)]`; other
+/// cfg expressions are left alone).
+fn is_cfg_test(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        attr.path().is_ident("cfg")
+            && attr
+                .meta
+                .require_list()
+                .is_ok_and(|list| list.tokens.to_string().trim() == "test")
+    })
 }
 
 /// The attributes of an `impl` member.

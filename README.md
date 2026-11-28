@@ -33,7 +33,8 @@ editable by hand, and portable between tools.
   the model can only see its working directory, and nothing else — no host
   filesystem, no network (unless you opt in per conversation). `repo_map`
   builds a structural map of the code (Rust items with exact line spans and
-  doc-comment spans, honoring `.gitignore`) and `find_references` locates
+  doc-comment spans, honoring `.gitignore`; test files and `#[cfg(test)]`
+  modules excluded by default) and `find_references` locates
   whole-identifier references classified as `[def]`/`[call]`/`[type]`/
   `[use]`/`[ref]`, so the model can navigate large codebases without reading
   every file.

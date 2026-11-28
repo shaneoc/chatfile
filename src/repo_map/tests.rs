@@ -52,7 +52,7 @@ pub fn free_fn(x: i32) -> i32 {
 "#,
     );
 
-    let out = build_repo_map(dir.path(), dir.path(), 200).unwrap();
+    let out = build_repo_map(dir.path(), dir.path(), 200, false).unwrap();
     assert_eq!(
         out,
         r#"== src/widget.rs ==
@@ -68,7 +68,88 @@ pub const LIMIT: u32 L26-L26
 static COUNT: u32 L27-L27
 type Alias L28-L28
 mod inner L29-L31
+  pub fn deep() L30-L30
 pub fn free_fn(x: i32) -> i32 L33-L35
+"#
+    );
+}
+
+#[test]
+fn repo_map_recurses_into_nested_inline_modules() {
+    let dir = TempDir::new().unwrap();
+    write(
+        dir.path(),
+        "nested.rs",
+        "pub fn top() {}\n\nmod a {\n    pub fn alpha() {}\n\n    impl Thing {\n        pub fn beta() {}\n    }\n\n    mod b {\n        pub fn gamma() {}\n    }\n}\n",
+    );
+
+    let out = build_repo_map(dir.path(), dir.path(), 200, false).unwrap();
+    assert_eq!(
+        out,
+        r#"== nested.rs ==
+pub fn top() L1-L1
+mod a L3-L13
+  pub fn alpha() L4-L4
+  impl Thing L6-L8
+    pub fn beta() L7-L7
+  mod b L10-L12
+    pub fn gamma() L11-L11
+"#
+    );
+}
+
+#[test]
+fn repo_map_skips_cfg_test_items_by_default() {
+    let dir = TempDir::new().unwrap();
+    write(
+        dir.path(),
+        "lib.rs",
+        "pub fn real() {}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn it_works() {}\n}\n",
+    );
+
+    let out = build_repo_map(dir.path(), dir.path(), 200, false).unwrap();
+    assert_eq!(out, "== lib.rs ==\npub fn real() L1-L1\n");
+
+    let out = build_repo_map(dir.path(), dir.path(), 200, true).unwrap();
+    assert_eq!(
+        out,
+        r#"== lib.rs ==
+pub fn real() L1-L1
+mod tests L4-L7
+  fn it_works() L6-L6
+"#
+    );
+}
+
+#[test]
+fn repo_map_skips_standalone_test_files_by_default() {
+    let dir = TempDir::new().unwrap();
+    write(dir.path(), "src/lib.rs", "pub fn kept() {}\n");
+    write(dir.path(), "tests.rs", "pub fn root_tests() {}\n");
+    write(dir.path(), "src/thing_test.rs", "pub fn unit() {}\n");
+    write(dir.path(), "src/thing_tests.rs", "pub fn multi() {}\n");
+    write(
+        dir.path(),
+        "tests/integration.rs",
+        "pub fn integration() {}\n",
+    );
+
+    let out = build_repo_map(dir.path(), dir.path(), 200, false).unwrap();
+    assert_eq!(out, "== src/lib.rs ==\npub fn kept() L1-L1\n");
+
+    let out = build_repo_map(dir.path(), dir.path(), 200, true).unwrap();
+    assert_eq!(
+        out,
+        r#"== src/lib.rs ==
+pub fn kept() L1-L1
+== src/thing_test.rs ==
+pub fn unit() L1-L1
+== src/thing_tests.rs ==
+pub fn multi() L1-L1
+== tests/integration.rs ==
+pub fn integration() L1-L1
+== tests.rs ==
+pub fn root_tests() L1-L1
 "#
     );
 }
@@ -83,7 +164,7 @@ fn repo_map_honors_gitignore_and_skips_dotdirs() {
     write(dir.path(), ".git/config", "[core]\n");
     write(dir.path(), ".hidden/secret.rs", "pub fn hidden() {}\n");
 
-    let out = build_repo_map(dir.path(), dir.path(), 200).unwrap();
+    let out = build_repo_map(dir.path(), dir.path(), 200, false).unwrap();
     assert!(out.contains("== keep.rs =="), "{out}");
     assert!(out.contains("pub fn kept() L1-L1"), "{out}");
     assert!(!out.contains("ignored.rs"), "{out}");
@@ -98,7 +179,7 @@ fn repo_map_rejects_subdir_outside_root() {
     let outside = TempDir::new().unwrap();
     write(outside.path(), "x.rs", "pub fn x() {}\n");
 
-    let err = build_repo_map(root.path(), outside.path(), 200).unwrap_err();
+    let err = build_repo_map(root.path(), outside.path(), 200, false).unwrap_err();
     assert!(err.contains("outside root"), "{err}");
 }
 
@@ -111,7 +192,7 @@ fn repo_map_truncates_at_max_entries() {
         "pub fn a() {}\npub fn b() {}\npub fn c() {}\npub fn d() {}\npub fn e() {}\n",
     );
 
-    let out = build_repo_map(dir.path(), dir.path(), 3).unwrap();
+    let out = build_repo_map(dir.path(), dir.path(), 3, false).unwrap();
     assert_eq!(
         out,
         "== many.rs ==\n\
@@ -128,7 +209,7 @@ fn repo_map_reports_no_entries_when_unmappable() {
     write(dir.path(), "notes.txt", "just text\n");
 
     assert_eq!(
-        build_repo_map(dir.path(), dir.path(), 200).unwrap(),
+        build_repo_map(dir.path(), dir.path(), 200, false).unwrap(),
         "(no entries)"
     );
 }
@@ -245,7 +326,7 @@ Setext body.
 "#,
     );
 
-    let out = build_repo_map(dir.path(), dir.path(), 200).unwrap();
+    let out = build_repo_map(dir.path(), dir.path(), 200, false).unwrap();
     assert_eq!(
         out,
         r#"== README.md ==
@@ -309,7 +390,7 @@ fn repo_map_maps_c_declarations() {
     let dir = TempDir::new().unwrap();
     write(dir.path(), "probe.c", C_FIXTURE);
 
-    let out = build_repo_map(dir.path(), dir.path(), 200).unwrap();
+    let out = build_repo_map(dir.path(), dir.path(), 200, false).unwrap();
     assert_eq!(
         out,
         r#"== probe.c ==
@@ -361,7 +442,7 @@ fn repo_map_maps_lua_functions() {
     let dir = TempDir::new().unwrap();
     write(dir.path(), "app.lua", LUA_FIXTURE);
 
-    let out = build_repo_map(dir.path(), dir.path(), 200).unwrap();
+    let out = build_repo_map(dir.path(), dir.path(), 200, false).unwrap();
     assert_eq!(
         out,
         r#"== app.lua ==
@@ -401,7 +482,7 @@ fn repo_map_maps_fallback_files() {
         "[package]\nname = \"x\"\n\n[build]\ntask = 1\n",
     );
 
-    let out = build_repo_map(dir.path(), dir.path(), 200).unwrap();
+    let out = build_repo_map(dir.path(), dir.path(), 200, false).unwrap();
     assert_eq!(
         out,
         r#"== config.toml ==

@@ -338,12 +338,15 @@ pub fn tool_schemas(config: &ToolConfig) -> Vec<Json> {
              spans (L45-L62), and doc-comment spans ([doc L38-L44]) so you can \
              fetch full docs and bodies on demand with read_file(path, \
              start_line, limit). Prefer this over list_files + read_file to \
-             orient in an unfamiliar codebase.",
+             orient in an unfamiliar codebase. Test code is excluded by \
+             default (standalone test files/directories and #[cfg(test)] \
+             modules); set include_tests to true to include it.",
             json!({
                 "type": "object",
                 "properties": {
                     "subdir": {"type": "string", "description": "Subdirectory to map (default \".\")"},
-                    "max_entries": {"type": "integer", "description": "Maximum number of entries (default 200)"}
+                    "max_entries": {"type": "integer", "description": "Maximum number of entries (default 200)"},
+                    "include_tests": {"type": "boolean", "description": "Include test files/directories and #[cfg(test)] modules (default false)"}
                 }
             }),
             &[],
@@ -680,6 +683,10 @@ fn repo_map_tool(args: &Json, config: &ToolConfig) -> String {
     let max_entries = arg_usize(args, "max_entries")
         .unwrap_or(REPO_MAP_CAP)
         .max(1);
+    let include_tests = args
+        .get("include_tests")
+        .and_then(Json::as_bool)
+        .unwrap_or(false);
     let target = match resolve_safe_path(&config.work_dir, subdir) {
         Ok(p) => p,
         Err(e) => return format!("Error: {e}"),
@@ -687,7 +694,7 @@ fn repo_map_tool(args: &Json, config: &ToolConfig) -> String {
     if !target.is_dir() {
         return format!("Error: not a directory: {subdir}");
     }
-    match crate::repo_map::build_repo_map(&config.work_dir, &target, max_entries) {
+    match crate::repo_map::build_repo_map(&config.work_dir, &target, max_entries, include_tests) {
         Ok(out) => out,
         Err(e) => format!("Error: {e}"),
     }
