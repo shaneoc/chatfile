@@ -39,6 +39,8 @@ pub const DEFAULT_TOOLS: &[&str] = &[
     "write_file",
     "edit_file",
     "search_files",
+    "repo_map",
+    "find_references",
     "fetch_url",
     "bash",
 ];
@@ -328,6 +330,45 @@ pub fn tool_schemas(config: &ToolConfig) -> Vec<Json> {
             }),
             &["query"],
             )),
+            "repo_map" => v.push(schema(
+            "repo_map",
+            "Build a structural map of the code under a subdirectory, honoring \
+             .gitignore. For Rust files: every mod/struct/enum/trait/impl/\
+             type/const/static/fn with its visibility, exact 1-based line \
+             spans (L45-L62), and doc-comment spans ([doc L38-L44]) so you can \
+             fetch full docs and bodies on demand with read_file(path, \
+             start_line, limit). Prefer this over list_files + read_file to \
+             orient in an unfamiliar codebase.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "subdir": {"type": "string", "description": "Subdirectory to map (default \".\")"},
+                    "max_entries": {"type": "integer", "description": "Maximum number of entries (default 200)"}
+                }
+            }),
+            &[],
+            )),
+            "find_references" => v.push(schema(
+            "find_references",
+            "Find references to a symbol across the codebase. Rust, Markdown, \
+             C, and Lua files are matched on whole identifiers via their \
+             syntax trees (comments and string literals ignored, substrings \
+             never match); Rust hits are classified as [def] (definition), \
+             [call] (function/method call), [type] (type path or struct \
+             literal), [use] (import), or [ref] (field access / identifier \
+             expression), C hits as [def]/[call]/[type]/[ref]; other text \
+             files use word-boundary matching. Returns `path:line [kind]: \
+             source line` (max 100).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "symbol": {"type": "string", "description": "Exact symbol name to find"},
+                    "subdir": {"type": "string", "description": "Subdirectory to search (default \".\")"},
+                    "max_matches": {"type": "integer", "description": "Maximum number of matches (default 100)"}
+                }
+            }),
+            &["symbol"],
+            )),
             "fetch_url" if config.network => v.push(schema(
             "fetch_url",
             "Fetch an http(s) URL and return its content as plain text (HTML \
@@ -404,6 +445,8 @@ pub async fn execute(name: &str, arguments: &str, config: &ToolConfig) -> String
         "write_file" => write_file(&args, config),
         "edit_file" => edit_file(&args, config),
         "search_files" => search_files(&args, config),
+        "repo_map" => repo_map_tool(&args, config),
+        "find_references" => find_references_tool(&args, config),
         "fetch_url" => fetch_url(&args, config).await,
         "bash" => bash(&args, config).await,
         other => format!("Error: unknown tool '{other}'"),
@@ -624,6 +667,54 @@ fn search_files(args: &Json, config: &ToolConfig) -> String {
         out.push_str("… (truncated at 50 matches)\n");
     }
     out
+}
+
+/// Default cap on `repo_map` entries.
+const REPO_MAP_CAP: usize = 200;
+
+/// Default cap on `find_references` matches.
+const FIND_REFS_CAP: usize = 100;
+
+fn repo_map_tool(args: &Json, config: &ToolConfig) -> String {
+    let subdir = arg_str(args, "subdir").unwrap_or(".");
+    let max_entries = arg_usize(args, "max_entries")
+        .unwrap_or(REPO_MAP_CAP)
+        .max(1);
+    let target = match resolve_safe_path(&config.work_dir, subdir) {
+        Ok(p) => p,
+        Err(e) => return format!("Error: {e}"),
+    };
+    if !target.is_dir() {
+        return format!("Error: not a directory: {subdir}");
+    }
+    match crate::repo_map::build_repo_map(&config.work_dir, &target, max_entries) {
+        Ok(out) => out,
+        Err(e) => format!("Error: {e}"),
+    }
+}
+
+fn find_references_tool(args: &Json, config: &ToolConfig) -> String {
+    let Some(symbol) = arg_str(args, "symbol") else {
+        return "Error: missing 'symbol'".to_string();
+    };
+    if symbol.trim().is_empty() {
+        return "Error: 'symbol' is empty".to_string();
+    }
+    let subdir = arg_str(args, "subdir").unwrap_or(".");
+    let max_matches = arg_usize(args, "max_matches")
+        .unwrap_or(FIND_REFS_CAP)
+        .max(1);
+    let target = match resolve_safe_path(&config.work_dir, subdir) {
+        Ok(p) => p,
+        Err(e) => return format!("Error: {e}"),
+    };
+    if !target.is_dir() {
+        return format!("Error: not a directory: {subdir}");
+    }
+    match crate::repo_map::find_symbol_references(&config.work_dir, &target, symbol, max_matches) {
+        Ok(out) => out,
+        Err(e) => format!("Error: {e}"),
+    }
 }
 
 async fn fetch_url(args: &Json, config: &ToolConfig) -> String {

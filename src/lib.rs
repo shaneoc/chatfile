@@ -13,14 +13,19 @@
 //!   sandbox policy, TUI settings, and prompt overrides.
 //! - [`parser`] — parse and serialize `.chat.md` files (frontmatter, turns,
 //!   persisted tool results, reasoning blocks).
+//! - [`repo_map`] — repository map (`repo_map`) and symbol-reference lookup
+//!   (`find_references`) over the working directory: `syn`-based Rust
+//!   analysis with exact line spans, a `.gitignore`-aware walker, and
+//!   per-language dispatch hooks.
 //! - [`context`] — hierarchical `AGENTS.md` context: walk up from the
 //!   conversation file to the vault root (a `.git` or `.chatfile` marker)
 //!   and concatenate the instructions found along the way.
 //! - [`llm`] — OpenAI-compatible `/v1/chat/completions` client with SSE
 //!   streaming, including tool-call fragments and `reasoning_content`.
 //! - [`tools`] — built-in tools (`list_files`, `read_file`, `write_file`,
-//!   `edit_file`, `search_files`, `fetch_url`, sandboxed `bash`) and the
-//!   multi-turn tool-calling loop ([`tools::run_turn`]).
+//!   `edit_file`, `search_files`, `repo_map`, `find_references`, `fetch_url`,
+//!   sandboxed `bash`) and the multi-turn tool-calling loop
+//!   ([`tools::run_turn`]).
 //! - [`sandbox`] — rootless bubblewrap sandbox used by the `bash` tool
 //!   (policy comes from [`config::SandboxConfig`]).
 //! - [`tui`] — the interactive `ratatui` terminal UI.
@@ -48,6 +53,7 @@ pub mod config;
 pub mod context;
 pub mod llm;
 pub mod parser;
+pub mod repo_map;
 pub mod sandbox;
 pub mod tools;
 pub mod tui;

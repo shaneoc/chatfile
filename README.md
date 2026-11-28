@@ -27,10 +27,16 @@ editable by hand, and portable between tools.
   streaming, cancel (Ctrl+C), and keyboard/mouse-wheel scrolling; `run` mode
   streams the next assistant turn to stdout for scripting (e.g. from Neovim).
 - **Sandboxed agent tools** — built-in `list_files`, `read_file`, `write_file`,
-  `edit_file`, `search_files`, `fetch_url`, and a `bash` tool executed inside a
+  `edit_file`, `search_files`, `repo_map`, `find_references`, `fetch_url`, and
+  a `bash` tool executed inside a
   rootless [`bubblewrap`](https://github.com/containers/bubblewrap) sandbox:
   the model can only see its working directory, and nothing else — no host
-  filesystem, no network (unless you opt in per conversation).
+  filesystem, no network (unless you opt in per conversation). `repo_map`
+  builds a structural map of the code (Rust items with exact line spans and
+  doc-comment spans, honoring `.gitignore`) and `find_references` locates
+  whole-identifier references classified as `[def]`/`[call]`/`[type]`/
+  `[use]`/`[ref]`, so the model can navigate large codebases without reading
+  every file.
 - **Multi-turn tool loop** — tool calls are streamed, executed against the
   conversation's working directory, persisted as `**Tool**` turns, and fed back
   to the model until it produces a final answer.

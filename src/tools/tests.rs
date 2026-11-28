@@ -248,6 +248,36 @@ async fn search_files_is_case_insensitive_and_capped() {
 }
 
 #[tokio::test]
+async fn repo_map_and_find_references_tools_work() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(
+        dir.path().join("a.rs"),
+        "pub struct Thing {\n    pub x: u32,\n}\n\nimpl Thing {\n    pub fn make() -> Self {\n        Self { x: 1 }\n    }\n}\n",
+    )
+    .unwrap();
+    let cfg = config(dir.path());
+
+    let out = execute("repo_map", "{}", &cfg).await;
+    assert!(out.contains("== a.rs =="), "{out}");
+    assert!(out.contains("pub struct Thing L1-L3"), "{out}");
+    assert!(out.contains("impl Thing L5-L9"), "{out}");
+    assert!(out.contains("pub fn make() -> Self L6-L8"), "{out}");
+
+    let out = execute("find_references", r#"{"symbol": "Thing"}"#, &cfg).await;
+    assert!(out.contains("a.rs:1 [def]:"), "{out}");
+    assert!(out.contains("a.rs:5 [def]:"), "{out}");
+
+    let out = execute("find_references", r#"{"symbol": "make"}"#, &cfg).await;
+    assert!(out.contains("a.rs:6 [def]:"), "{out}");
+
+    // Errors are reported as text, never panicked.
+    let out = execute("find_references", r#"{"symbol": ""}"#, &cfg).await;
+    assert!(out.contains("'symbol' is empty"), "{out}");
+    let out = execute("repo_map", r#"{"subdir": "../outside"}"#, &cfg).await;
+    assert!(out.starts_with("Error:"), "{out}");
+}
+
+#[tokio::test]
 async fn unknown_tool_and_bad_json_report_errors() {
     let dir = TempDir::new().unwrap();
     let cfg = config(dir.path());
@@ -316,7 +346,9 @@ fn tool_schemas_follow_config() {
             "read_file",
             "write_file",
             "edit_file",
-            "search_files"
+            "search_files",
+            "repo_map",
+            "find_references"
         ]
     );
 

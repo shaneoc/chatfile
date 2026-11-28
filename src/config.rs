@@ -276,8 +276,9 @@ pub struct ProfileConfig {
     pub scope: Option<String>,
     /// Built-in tools enabled for conversations that use this profile; names
     /// from `list_files`, `read_file`, `write_file`, `edit_file`,
-    /// `search_files`, `fetch_url`, `bash` (`fetch_url` and `bash` still
-    /// require the conversation frontmatter's `network`/`allow_shell`).
+    /// `search_files`, `repo_map`, `find_references`, `fetch_url`, `bash`
+    /// (`fetch_url` and `bash` still require the conversation frontmatter's
+    /// `network`/`allow_shell`).
     pub tools: Option<Vec<String>>,
     /// The model's context window in tokens (a positive integer); when set,
     /// it drives the TUI's context meter and automatic compaction (§5.4 of
