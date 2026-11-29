@@ -22,10 +22,10 @@
 //!   and concatenate the instructions found along the way.
 //! - [`llm`] — OpenAI-compatible `/v1/chat/completions` client with SSE
 //!   streaming, including tool-call fragments and `reasoning_content`.
-//! - [`tools`] — built-in tools (`list_files`, `read_file`, `write_file`,
-//!   `edit_file`, `search_files`, `repo_map`, `find_references`, `fetch_url`,
-//!   sandboxed `bash`) and the multi-turn tool-calling loop
-//!   ([`tools::run_turn`]).
+//! - [`tools`] — built-in tools (`list_files`, `read_file`, `read_pdf`
+//!   (page-by-page PDF text via poppler-utils), `write_file`, `edit_file`,
+//!   `search_files`, `repo_map`, `find_references`, `fetch_url`, sandboxed
+//!   `bash`) and the multi-turn tool-calling loop ([`tools::run_turn`]).
 //! - [`sandbox`] — rootless bubblewrap sandbox used by the `bash` tool
 //!   (policy comes from [`config::SandboxConfig`]).
 //! - [`tui`] — the interactive `ratatui` terminal UI.

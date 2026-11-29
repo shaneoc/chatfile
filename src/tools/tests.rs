@@ -356,6 +356,7 @@ fn tool_schemas_follow_config() {
         vec![
             "list_files",
             "read_file",
+            "read_pdf",
             "write_file",
             "edit_file",
             "search_files",
@@ -1044,4 +1045,212 @@ fn append_turn_appends_and_round_trips() {
     let data = parser::parse_tool_turn(&conv.turns[2]).expect("well-formed");
     assert_eq!(data.name, "list_files");
     assert_eq!(data.output, "x.md  1");
+}
+
+// -----------------------------------------------------------------------
+// read_pdf
+// -----------------------------------------------------------------------
+
+#[test]
+fn default_tools_include_read_pdf() {
+    let pos = DEFAULT_TOOLS
+        .iter()
+        .position(|t| *t == "read_pdf")
+        .expect("read_pdf in DEFAULT_TOOLS");
+    assert_eq!(DEFAULT_TOOLS[pos - 1], "read_file");
+    assert_eq!(DEFAULT_TOOLS[pos + 1], "write_file");
+}
+
+#[test]
+fn tool_schemas_include_read_pdf() {
+    let dir = TempDir::new().unwrap();
+    let cfg = config(dir.path());
+    let schema = tool_schemas(&cfg)
+        .into_iter()
+        .find(|v| v["function"]["name"] == "read_pdf")
+        .expect("read_pdf in the schemas");
+    assert_eq!(
+        schema["function"]["parameters"]["required"],
+        json!(["path"])
+    );
+    let props = &schema["function"]["parameters"]["properties"];
+    assert!(props.get("path").is_some(), "{props}");
+    assert!(props.get("start_page").is_some(), "{props}");
+    assert!(props.get("end_page").is_some(), "{props}");
+}
+
+#[tokio::test]
+async fn read_pdf_reports_missing_path() {
+    let dir = TempDir::new().unwrap();
+    let cfg = config(dir.path());
+    let out = execute("read_pdf", "{}", &cfg).await;
+    assert_eq!(out, "Error: missing 'path'");
+}
+
+#[tokio::test]
+async fn read_pdf_rejects_path_escape() {
+    let dir = TempDir::new().unwrap();
+    let cfg = config(dir.path());
+    let out = execute("read_pdf", r#"{"path": "../outside.pdf"}"#, &cfg).await;
+    assert!(out.contains("escapes the working directory"), "{out}");
+    let out = execute("read_pdf", r#"{"path": "/etc/passwd"}"#, &cfg).await;
+    assert!(out.contains("absolute paths are not allowed"), "{out}");
+}
+
+#[tokio::test]
+async fn read_pdf_rejects_invalid_page_ranges() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("doc.pdf"), "%PDF-1.4").unwrap();
+    let cfg = config(dir.path());
+
+    // start_page == 0.
+    let out = execute("read_pdf", r#"{"path": "doc.pdf", "start_page": 0}"#, &cfg).await;
+    assert!(out.starts_with("Error:"), "{out}");
+    assert!(
+        out.contains("'start_page' must be a positive integer"),
+        "{out}"
+    );
+
+    // start_page > end_page.
+    let out = execute(
+        "read_pdf",
+        r#"{"path": "doc.pdf", "start_page": 5, "end_page": 2}"#,
+        &cfg,
+    )
+    .await;
+    assert!(
+        out.contains("start_page 5 is greater than end_page 2"),
+        "{out}"
+    );
+
+    // More than 20 pages in one call (span 22).
+    let out = execute(
+        "read_pdf",
+        r#"{"path": "doc.pdf", "start_page": 1, "end_page": 22}"#,
+        &cfg,
+    )
+    .await;
+    assert!(out.contains("at most 20 per call"), "{out}");
+}
+
+#[test]
+fn parse_pdfinfo_pages_extracts_total() {
+    let stdout = "Title:          A Mock Paper\nPages:          12\nPage size:      612 x 792 pts (letter)\n";
+    assert_eq!(parse_pdfinfo_pages(stdout).unwrap(), 12);
+    // Tab-separated, like some pdfinfo builds.
+    assert_eq!(parse_pdfinfo_pages("Pages:\t3\n").unwrap(), 3);
+    // No Pages: line at all.
+    assert!(parse_pdfinfo_pages("Title: no count here\n").is_err());
+    // Non-numeric count.
+    assert!(parse_pdfinfo_pages("Pages:          many\n").is_err());
+}
+
+#[test]
+fn format_pdf_pages_splits_form_feeds_and_appends_footer() {
+    // Two form-feed-separated pages plus pdftotext's trailing form feed.
+    let raw = "page one text\nline two\n\u{0c}page two text\n\u{0c}";
+    assert_eq!(
+        format_pdf_pages(raw, 1, 2, 5),
+        "--- Page 1 ---\npage one text\nline two\n\n--- Page 2 ---\npage two text\n\n".to_string()
+            + "(5 pages total, showing 1-2)\n"
+    );
+    // A single page with no form feed at all.
+    assert_eq!(
+        format_pdf_pages("only page", 3, 3, 3),
+        "--- Page 3 ---\nonly page\n\n(3 pages total, showing 3-3)\n"
+    );
+}
+
+#[test]
+fn read_pdf_with_bins_end_to_end_with_mock_binaries() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = TempDir::new().unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let pdfinfo = bin.join("pdfinfo");
+    let pdftotext = bin.join("pdftotext");
+    // Mock pdfinfo: the page count is encoded in the file name (doc-<N>.pdf).
+    // The raw string is intentionally left at column 0: the shebang and the
+    // script's indentation must survive byte-for-byte.
+    std::fs::write(
+        &pdfinfo,
+        r#"#!/bin/sh
+path=""
+for a in "$@"; do path="$a"; done
+pages="${path##*-}"
+pages="${pages%.pdf}"
+printf 'Title:          mock\nPages:          %s\nPage size:      612 x 792 pts (letter)\n' "$pages"
+"#,
+    )
+    .unwrap();
+    // Mock pdftotext: one "page N text" line per requested page,
+    // form-feed separated, with a trailing form feed like the real binary.
+    std::fs::write(
+        &pdftotext,
+        r#"#!/bin/sh
+start="1"; end="1"
+while [ $# -gt 0 ]; do
+case "$1" in
+-f) start="$2"; shift 2;;
+-l) end="$2"; shift 2;;
+*) shift;;
+esac
+done
+i="$start"; first=1
+while [ "$i" -le "$end" ]; do
+  [ "$first" -eq 1 ] || printf '\f'
+printf 'page %s text\n' "$i"
+  first=0
+  i=$((i+1))
+done
+printf '\f'
+"#,
+    )
+    .unwrap();
+    for p in [&pdfinfo, &pdftotext] {
+        let mut perm = std::fs::metadata(p).unwrap().permissions();
+        perm.set_mode(0o755);
+        std::fs::set_permissions(p, perm).unwrap();
+    }
+
+    let cfg = config(dir.path());
+    std::fs::write(dir.path().join("doc-3.pdf"), "%PDF-1.4 mock bytes").unwrap();
+    std::fs::write(dir.path().join("doc-10.pdf"), "%PDF-1.4 mock bytes").unwrap();
+
+    // Default range 1..=5 clamps to the document's 3 pages, formatted with
+    // page headers and the total-pages footer.
+    let out = read_pdf_with_bins(&json!({"path": "doc-3.pdf"}), &cfg, &pdfinfo, &pdftotext);
+    assert_eq!(
+        out,
+        "--- Page 1 ---\npage 1 text\n\n--- Page 2 ---\npage 2 text\n\n--- Page 3 ---\npage 3 text\n\n"
+            .to_string()
+            + "(3 pages total, showing 1-3)\n"
+    );
+
+    // Default range 1..=5 on a longer document: exactly 5 pages shown.
+    let out = read_pdf_with_bins(&json!({"path": "doc-10.pdf"}), &cfg, &pdfinfo, &pdftotext);
+    assert!(out.starts_with("--- Page 1 ---\npage 1 text\n"), "{out}");
+    assert!(out.contains("\n--- Page 5 ---\npage 5 text\n"), "{out}");
+    assert!(!out.contains("--- Page 6 ---"), "{out}");
+    assert!(out.ends_with("(10 pages total, showing 1-5)\n"), "{out}");
+
+    // start_page past the end is an informational note, not an error.
+    let out = read_pdf_with_bins(
+        &json!({"path": "doc-3.pdf", "start_page": 9}),
+        &cfg,
+        &pdfinfo,
+        &pdftotext,
+    );
+    assert_eq!(out, "(PDF has 3 pages; start_page 9 is past the end)");
+
+    // A missing binary reports the install hint naming poppler-utils.
+    let out = read_pdf_with_bins(
+        &json!({"path": "doc-3.pdf"}),
+        &cfg,
+        &bin.join("definitely-missing"),
+        &pdftotext,
+    );
+    assert!(out.starts_with("Error:"), "{out}");
+    assert!(out.contains("poppler-utils"), "{out}");
 }

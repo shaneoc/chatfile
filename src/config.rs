@@ -275,10 +275,11 @@ pub struct ProfileConfig {
     /// Default tool scope: `"folder"` or `"vault"`.
     pub scope: Option<String>,
     /// Built-in tools enabled for conversations that use this profile; names
-    /// from `list_files`, `read_file`, `write_file`, `edit_file`,
+    /// from `list_files`, `read_file`, `read_pdf`, `write_file`, `edit_file`,
     /// `search_files`, `repo_map`, `find_references`, `fetch_url`, `bash`
     /// (`fetch_url` and `bash` still require the conversation frontmatter's
-    /// `network`/`allow_shell`).
+    /// `network`/`allow_shell`; `read_pdf` shells out to poppler-utils'
+    /// `pdfinfo` and `pdftotext`).
     pub tools: Option<Vec<String>>,
     /// The model's context window in tokens (a positive integer); when set,
     /// it drives the TUI's context meter and automatic compaction (§5.4 of

@@ -26,9 +26,12 @@ editable by hand, and portable between tools.
 - **Interactive TUI** — a `ratatui` terminal UI with per-role styling, live
   streaming, cancel (Ctrl+C), and keyboard/mouse-wheel scrolling; `run` mode
   streams the next assistant turn to stdout for scripting (e.g. from Neovim).
-- **Sandboxed agent tools** — built-in `list_files`, `read_file`, `write_file`,
-  `edit_file`, `search_files`, `repo_map`, `find_references`, `fetch_url`, and
-  a `bash` tool executed inside a
+- **Sandboxed agent tools** — built-in `list_files`, `read_file`, `read_pdf`
+  (page-by-page PDF text via poppler-utils' `pdfinfo`/`pdftotext`, default
+  pages 1-5, at most 20 pages per call, so long papers and datasheets can be
+  read without overflowing the context window), `write_file`, `edit_file`,
+  `search_files`, `repo_map`, `find_references`, `fetch_url`, and a `bash`
+  tool executed inside a
   rootless [`bubblewrap`](https://github.com/containers/bubblewrap) sandbox:
   the model can only see its working directory, and nothing else — no host
   filesystem, no network (unless you opt in per conversation). `repo_map`

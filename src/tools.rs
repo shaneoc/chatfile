@@ -1,6 +1,7 @@
 //! Built-in tools and the multi-turn tool-calling loop.
 //!
-//! Tools are pure-Rust file operations plus a sandboxed `bash`. Every path
+//! Tools are file operations (pure Rust, except `read_pdf`, which shells out
+//! to poppler-utils) plus a sandboxed `bash`. Every path
 //! argument is resolved against the conversation's working directory and
 //! verified to stay inside it (symlinks included), so a model — or a
 //! hand-edited file — cannot read or write outside the vault.
@@ -10,6 +11,7 @@
 //! back as `role: "tool"` messages, and repeat until the model produces a
 //! final text reply (or [`MAX_TOOL_ITERATIONS`] is reached).
 
+use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
@@ -36,6 +38,7 @@ pub const MAX_TOOL_ITERATIONS: usize = 15;
 pub const DEFAULT_TOOLS: &[&str] = &[
     "list_files",
     "read_file",
+    "read_pdf",
     "write_file",
     "edit_file",
     "search_files",
@@ -285,6 +288,24 @@ pub fn tool_schemas(config: &ToolConfig) -> Vec<Json> {
             }),
             &["path"],
             )),
+            "read_pdf" => v.push(schema(
+            "read_pdf",
+            "Read a PDF file page-by-page (poppler-utils: pdfinfo + pdftotext). \
+             Returns the requested pages with `--- Page N ---` headers and a \
+             total-pages footer, so long papers and datasheets can be consumed \
+             in context-friendly slices (default pages 1-5, at most 20 pages \
+             per call).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "PDF file path relative to the working directory"},
+                    "start_page": {"type": "integer", "description": "First page to read, 1-based (default 1)"},
+                    "end_page": {"type": "integer", "description": "Last page to read, inclusive (default start_page + 4)"}
+                },
+                "required": ["path"]
+            }),
+            &["path"],
+            )),
             "write_file" => v.push(schema(
             "write_file",
             "Create or overwrite a file in the working directory with the given \
@@ -445,6 +466,7 @@ pub async fn execute(name: &str, arguments: &str, config: &ToolConfig) -> String
     let out = match name {
         "list_files" => list_files(&args, config),
         "read_file" => read_file(&args, config),
+        "read_pdf" => read_pdf(&args, config),
         "write_file" => write_file(&args, config),
         "edit_file" => edit_file(&args, config),
         "search_files" => search_files(&args, config),
@@ -559,6 +581,184 @@ fn read_file(args: &Json, config: &ToolConfig) -> String {
     }
     out.push_str(&format!("({total} lines total, showing {start}-{end})\n"));
     out
+}
+
+// ---------------------------------------------------------------------------
+// PDF tools
+// ---------------------------------------------------------------------------
+
+/// Maximum number of pages a single `read_pdf` call may request.
+const PDF_MAX_PAGES: usize = 20;
+
+/// Parse the total page count out of `pdfinfo`'s stdout: the value of the
+/// `Pages:` line (whitespace-separated, as printed by poppler-utils).
+pub fn parse_pdfinfo_pages(stdout: &str) -> Result<usize> {
+    for raw in stdout.lines() {
+        let line = raw.trim();
+        let Some(rest) = line.strip_prefix("Pages:") else {
+            continue;
+        };
+        return rest
+            .trim()
+            .parse::<usize>()
+            .with_context(|| format!("invalid page count in pdfinfo output: {line:?}"));
+    }
+    bail!("no 'Pages:' line found in pdfinfo output")
+}
+
+/// Format the raw `pdftotext -layout` output of a page range into the
+/// tool's result text: one `--- Page N ---` header per page (pages are
+/// separated by form-feed characters in the raw output) followed by a
+/// footer giving the document's total page count and the range shown.
+pub fn format_pdf_pages(
+    raw_text: &str,
+    start_page: usize,
+    end_page: usize,
+    total_pages: usize,
+) -> String {
+    let mut out = String::new();
+    for (i, page) in raw_text.split('\u{0c}').enumerate() {
+        let n = start_page + i;
+        if n > end_page {
+            break;
+        }
+        out.push_str(&format!("--- Page {n} ---\n"));
+        out.push_str(page.trim());
+        out.push('\n');
+        out.push('\n');
+    }
+    out.push_str(&format!(
+        "({total_pages} pages total, showing {start_page}-{end_page})\n"
+    ));
+    out
+}
+
+/// Read one 1-based page argument of a `read_pdf` call: a missing key yields
+/// `default`; `0`, negatives, and non-integers are rejected.
+fn page_arg(args: &Json, key: &str, default: usize) -> Result<usize, String> {
+    let Some(v) = args.get(key) else {
+        return Ok(default);
+    };
+    let Some(n) = v.as_u64() else {
+        return Err(format!("Error: '{key}' must be a positive integer"));
+    };
+    if n == 0 {
+        return Err(format!("Error: '{key}' must be a positive integer (got 0)"));
+    }
+    Ok(n as usize)
+}
+
+/// Validate the `start_page`/`end_page` arguments of a `read_pdf` call: both
+/// are 1-based positive integers (defaulting to `1` and `start_page + 4`
+/// respectively), `start_page <= end_page`, and the inclusive range spans at
+/// most [`PDF_MAX_PAGES`] pages.
+fn read_pdf_range(args: &Json) -> Result<(usize, usize), String> {
+    let start = page_arg(args, "start_page", 1)?;
+    let end = page_arg(args, "end_page", start + 4)?;
+    if start > end {
+        return Err(format!(
+            "Error: start_page {start} is greater than end_page {end}"
+        ));
+    }
+    let span = end - start + 1;
+    if span > PDF_MAX_PAGES {
+        return Err(format!(
+            "Error: pages {start}-{end} span {span} pages, at most \
+             {PDF_MAX_PAGES} per call; narrow the range"
+        ));
+    }
+    Ok((start, end))
+}
+
+/// Run one external command and capture its stdout; a missing binary or a
+/// non-zero exit becomes a clear error naming `poppler-utils`.
+fn run_capture(bin: &Path, args: &[OsString]) -> Result<String> {
+    let out = std::process::Command::new(bin)
+        .args(args)
+        .output()
+        .with_context(|| {
+            format!(
+                "could not run '{}'; install poppler-utils to use read_pdf",
+                bin.display()
+            )
+        })?;
+    if !out.status.success() {
+        bail!(
+            "'{}' exited with {} (poppler-utils): {}",
+            bin.display(),
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Run the poppler pipeline behind [`read_pdf`]: `pdfinfo_bin <path>` for
+/// the document's total page count, then
+/// `pdftotext_bin -f <start> -l <end> -layout <path> -` for the page text,
+/// formatted by [`format_pdf_pages`]. `args` must carry a `path` (relative
+/// to the working directory) plus the page range; a `start_page` past the
+/// document's end yields a past-end note (like `read_file`), and a missing
+/// or failing binary names `poppler-utils`. The binaries are passed in
+/// explicitly so tests can substitute lightweight mocks.
+fn read_pdf_with_bins(
+    args: &Json,
+    config: &ToolConfig,
+    pdfinfo_bin: &Path,
+    pdftotext_bin: &Path,
+) -> String {
+    let Some(path_s) = arg_str(args, "path") else {
+        return "Error: missing 'path'".to_string();
+    };
+    let (start, end) = match read_pdf_range(args) {
+        Ok(r) => r,
+        Err(e) => return e,
+    };
+    let path = match resolve_safe_path(&config.work_dir, path_s) {
+        Ok(p) => p,
+        Err(e) => return format!("Error: {e}"),
+    };
+
+    let info = match run_capture(pdfinfo_bin, &[path.as_os_str().to_os_string()]) {
+        Ok(o) => o,
+        Err(e) => return format!("Error: {e}"),
+    };
+    let total = match parse_pdfinfo_pages(&info) {
+        Ok(n) => n,
+        Err(e) => return format!("Error: could not read the page count of {path_s}: {e}"),
+    };
+    if start > total {
+        return format!("(PDF has {total} pages; start_page {start} is past the end)");
+    }
+    let end = end.min(total);
+
+    let extract_args: Vec<OsString> = vec![
+        OsString::from("-f"),
+        OsString::from(start.to_string()),
+        OsString::from("-l"),
+        OsString::from(end.to_string()),
+        OsString::from("-layout"),
+        path.as_os_str().to_os_string(),
+        OsString::from("-"),
+    ];
+    let raw = match run_capture(pdftotext_bin, &extract_args) {
+        Ok(o) => o,
+        Err(e) => return format!("Error: {e}"),
+    };
+    format_pdf_pages(&raw, start, end, total)
+}
+
+/// Read a range of pages from a PDF file page-by-page (poppler-utils'
+/// `pdfinfo` + `pdftotext`), so a long paper or datasheet can be consumed in
+/// small context-friendly slices without overflowing the context window.
+fn read_pdf(args: &Json, config: &ToolConfig) -> String {
+    if arg_str(args, "path").is_none() {
+        return "Error: missing 'path'".to_string();
+    }
+    if let Err(e) = read_pdf_range(args) {
+        return e;
+    }
+    read_pdf_with_bins(args, config, Path::new("pdfinfo"), Path::new("pdftotext"))
 }
 
 fn write_file(args: &Json, config: &ToolConfig) -> String {
