@@ -231,6 +231,22 @@ impl AppConfig {
                     );
                 }
             }
+            if let Some(percent) = profile.compact_activate_percent {
+                if !(1..=100).contains(&percent) {
+                    anyhow::bail!(
+                        "profiles.{name}.compact_activate_percent must be between 1 and 100, found {percent}"
+                    );
+                }
+            }
+            // Stage 2 must fire strictly after stage 1 (resolved defaults
+            // included), so a staged pair can warm up before it activates.
+            let auto = profile.auto_compact_percent.unwrap_or(80);
+            let activate = profile.compact_activate_percent.unwrap_or(92);
+            if auto >= activate {
+                anyhow::bail!(
+                    "profiles.{name}.auto_compact_percent ({auto}) must be less than compact_activate_percent ({activate})"
+                );
+            }
         }
         Ok(())
     }
@@ -285,10 +301,16 @@ pub struct ProfileConfig {
     /// it drives the TUI's context meter and automatic compaction (§5.4 of
     /// `docs/format.md`). `None` disables both.
     pub context_limit: Option<u64>,
-    /// Percentage (`1..=100`) of `context_limit` at which chatfile
-    /// automatically compacts the conversation; `None` keeps the built-in
-    /// default of 80. Only meaningful when `context_limit` is set.
+    /// Percentage (`1..=100`) of `context_limit` at which chatfile stages
+    /// an automatic compaction (`compact: pending`, stage 1); `None` keeps
+    /// the built-in default of 80. Only meaningful when `context_limit` is
+    /// set.
     pub auto_compact_percent: Option<u8>,
+    /// Percentage (`1..=100`) of `context_limit` at which a staged
+    /// automatic compaction is activated (`compact: activate`, stage 2);
+    /// `None` keeps the built-in default of 92. Must be greater than
+    /// `auto_compact_percent`. Only meaningful when `context_limit` is set.
+    pub compact_activate_percent: Option<u8>,
 }
 
 /// Sandbox policy for the `bash` tool (the `[sandbox]` table).
@@ -496,6 +518,7 @@ struct ProfileOverrides {
     tools: Option<Vec<String>>,
     context_limit: Option<u64>,
     auto_compact_percent: Option<u8>,
+    compact_activate_percent: Option<u8>,
 }
 
 impl ProfileOverrides {
@@ -529,6 +552,9 @@ impl ProfileOverrides {
         }
         if let Some(v) = self.auto_compact_percent {
             profile.auto_compact_percent = Some(v);
+        }
+        if let Some(v) = self.compact_activate_percent {
+            profile.compact_activate_percent = Some(v);
         }
     }
 }

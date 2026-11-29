@@ -107,6 +107,63 @@ impl fmt::Display for Role {
     }
 }
 
+/// The value of the `compact` metadata tag (see §2.2 and §5 of
+/// `docs/format.md`). Lifted out of the free-form tag list on parse, with a
+/// stable, role-checked position in the rendered header.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum CompactState {
+    /// No `compact` tag.
+    #[default]
+    None,
+    /// `compact: true` — a context-compaction checkpoint (an answered
+    /// request plus its `**Assistant**` summary) or a trailing compaction
+    /// request (`**User**`-only). A window boundary.
+    Active,
+    /// `compact: pending` — a staged automatic-compaction request whose
+    /// `**Assistant**` summary follows (`**User**`-only). Not a window
+    /// boundary while no later `compact: activate` turn exists: the pair is
+    /// sent in full history (warm phase) but skipped out of the payload
+    /// (§5.2).
+    Pending,
+    /// `compact: activate` — the turn (a `**User**` prompt or a `**Tool**`
+    /// result) that activates the nearest preceding `compact: pending` pair:
+    /// from this turn on, requests start their history at that pair. Allowed
+    /// on `**User**` and `**Tool**` headers. A window boundary.
+    Activate,
+}
+
+impl CompactState {
+    /// The lowercase literal exactly as it appears in the header
+    /// (`"true"`, `"pending"`, `"activate"`); `None` for the untagged state.
+    pub fn literal(self) -> Option<&'static str> {
+        match self {
+            CompactState::None => None,
+            CompactState::Active => Some("true"),
+            CompactState::Pending => Some("pending"),
+            CompactState::Activate => Some("activate"),
+        }
+    }
+
+    /// Parse the lowercase literal from a header; `None` for any other value.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "true" => Some(CompactState::Active),
+            "pending" => Some(CompactState::Pending),
+            "activate" => Some(CompactState::Activate),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for CompactState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.literal() {
+            Some(lit) => f.write_str(lit),
+            None => f.write_str("none"),
+        }
+    }
+}
+
 /// Metadata attached to a turn boundary line.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TurnMeta {
@@ -115,11 +172,12 @@ pub struct TurnMeta {
     pub timestamp: Option<String>,
     /// Arbitrary `key: value` tags (e.g. `("model", "local-model")`).
     pub tags: Vec<(String, String)>,
-    /// Whether the header carried `compact: true` (a `**User**`-only tag
-    /// marking a context-compaction request; see §2.2 of `docs/format.md`).
-    /// Lifted out of [`TurnMeta::tags`] on parse so it has a stable,
-    /// role-checked position in the rendered header.
-    pub compact: bool,
+    /// The header's `compact` tag (a context-compaction marker; see §2.2
+    /// and §5 of `docs/format.md`): `true` and `pending` on `**User**`
+    /// headers only, `activate` on `**User**` or `**Tool**` headers. Lifted
+    /// out of [`TurnMeta::tags`] on parse so it has a stable, role-checked
+    /// position in the rendered header.
+    pub compact: CompactState,
     /// Whether the header carried `length_limit_reached: true` (an
     /// `**Assistant**`-only tag recording that the response was cut off at
     /// the model's output-token limit; see §2.5 of `docs/format.md`). Lifted
@@ -139,7 +197,7 @@ pub struct TurnMeta {
 
 impl TurnMeta {
     /// The metadata as it appears after the role in a header line — plain
-    /// segments joined by ` | ` (timestamp first, then `compact: true`,
+    /// segments joined by ` | ` (timestamp first, then `compact: <state>`,
     /// `length_limit_reached: true`, and `content_filtered: true` when set,
     /// then the remaining `key: value` pairs, and finally `tokens: <n>`
     /// when set — so it comes after `model`, `thinking`, and `tool_calls`)
@@ -149,8 +207,8 @@ impl TurnMeta {
         if let Some(ts) = &self.timestamp {
             parts.push(ts.clone());
         }
-        if self.compact {
-            parts.push("compact: true".to_string());
+        if self.compact != CompactState::None {
+            parts.push(format!("compact: {}", self.compact));
         }
         if self.length_limit_reached {
             parts.push("length_limit_reached: true".to_string());
@@ -713,28 +771,42 @@ fn parse_header_line(line: &str, line_no: usize) -> Result<(Role, TurnMeta)> {
             }
         }
     }
-    // The `compact` tag is a **User**-only switch marking a context-
-    // compaction request; it must be exactly the lowercase literal `true`.
-    // When present it is lifted out of the free-form tags into
-    // [`TurnMeta::compact`] (rendered right after the timestamp).
+    // The `compact` tag marks context-compaction state (§5); its value must
+    // be exactly one of the lowercase literals `true`, `pending`,
+    // `activate`, and it is role-checked: `true` and `pending` are
+    // **User**-only, while `activate` is also allowed on **Tool** headers
+    // (a mid-tool-loop activation). When present it is lifted out of the
+    // free-form tags into [`TurnMeta::compact`] (rendered right after the
+    // timestamp).
     for (k, v) in &meta.tags {
         if k == "compact" {
-            if role != Role::User {
+            let Some(state) = CompactState::parse(v) else {
                 return Err(line_error(
                     line_no,
-                    "'compact' metadata is only allowed on **User** headers",
+                    "'compact' metadata must be 'true', 'pending', or 'activate'",
                 ));
-            }
-            if v != "true" {
-                return Err(line_error(
-                    line_no,
-                    "'compact' metadata must be the literal value 'true'",
-                ));
+            };
+            match (role, state) {
+                (Role::User, _) => {}
+                (Role::Tool, CompactState::Activate) => {}
+                (Role::Tool, _) => {
+                    return Err(line_error(
+                        line_no,
+                        "'compact: true' and 'compact: pending' are only allowed on **User** headers",
+                    ));
+                }
+                (Role::System, _) | (Role::Assistant, _) => {
+                    return Err(line_error(
+                        line_no,
+                        "'compact' metadata is only allowed on **User** or **Tool** headers",
+                    ));
+                }
             }
         }
     }
-    if meta.tags.iter().any(|(k, _)| k == "compact") {
-        meta.compact = true;
+    if let Some((_, v)) = meta.tags.iter().find(|(k, _)| k == "compact") {
+        // `v` was validated against the literal set above.
+        meta.compact = CompactState::parse(v).unwrap_or_default();
         meta.tags.retain(|(k, _)| k != "compact");
     }
     // The `length_limit_reached` and `content_filtered` tags are
@@ -1883,29 +1955,70 @@ impl Conversation {
         self.project_turns(0..self.turns.len(), crate::config::ReasoningHistory::None)
     }
 
+    /// The section index where the API window (§5.2 of `docs/format.md`)
+    /// starts.
+    ///
+    /// The boundary is the **last** section whose `compact` value is
+    /// [`CompactState::Active`] (`compact: true`) or [`CompactState::Activate`]
+    /// (`compact: activate`), *except* a trailing unanswered `**User**` turn
+    /// that does not carry `compact: activate`: excluding it keeps a freshly
+    /// appended compaction request from truncating the very conversation
+    /// being summarized, while a trailing activation is the boundary for
+    /// the request it rides on. An activation boundary resolves to the
+    /// **nearest preceding** `compact: pending` section, so the staged pair
+    /// (request + summary) is re-sent with no gap; with no such section
+    /// (a hand-edited file) the window starts at the activation itself.
+    /// With no boundary at all, the window starts at the first non-`System`
+    /// section.
+    pub(crate) fn window_start(&self) -> usize {
+        let turns = &self.turns;
+        let n = turns.len();
+        let search_end = if n > 0
+            && turns[n - 1].role == Role::User
+            && turns[n - 1].meta.compact != CompactState::Activate
+        {
+            n - 1
+        } else {
+            n
+        };
+        let boundary = (0..search_end).rev().find(|&i| {
+            matches!(
+                turns[i].meta.compact,
+                CompactState::Active | CompactState::Activate
+            )
+        });
+        match boundary {
+            Some(i) if turns[i].meta.compact == CompactState::Activate => (0..i)
+                .rev()
+                .find(|&j| turns[j].meta.compact == CompactState::Pending)
+                .unwrap_or(i),
+            Some(i) => i,
+            None => usize::from(n > 0 && turns[0].role == Role::System),
+        }
+    }
+
+    /// Whether a staged `compact: pending` pair is present: the file's last
+    /// compaction marker (any `compact` value) is a `compact: pending` turn
+    /// (§5.4 of `docs/format.md`). While true the pair is not a window
+    /// boundary and is skipped out of payloads; a later `compact: activate`
+    /// turn ends the staged state.
+    pub fn has_staged_pending(&self) -> bool {
+        self.turns
+            .iter()
+            .rfind(|t| t.meta.compact != CompactState::None)
+            .is_some_and(|t| t.meta.compact == CompactState::Pending)
+    }
+
     /// The `tokens:` count from the most recent `**Assistant**` turn inside
-    /// the current context window — the §5 compaction window: everything
-    /// from the last `compact: true` checkpoint onward, or the whole file
-    /// (after the system section) when there is no checkpoint. A trailing
-    /// unanswered `**User**` turn is excluded from the checkpoint search,
-    /// exactly as in [`crate::llm::build_api_messages`]. `None` when no
+    /// the current context window — everything from [`Self::window_start`]
+    /// onward. Unlike [`crate::llm::build_api_messages`], this estimate is
+    /// not skip-aware: a staged pair's summary `tokens:` reflects the real
+    /// full-context size, so staging does not lower it. `None` when no
     /// assistant turn in the window carries a `tokens:` count.
     pub fn last_assistant_tokens_in_window(&self) -> Option<u64> {
         let turns = &self.turns;
-        let n = turns.len();
-        // A trailing **User** turn has no **Assistant** reply after it, so
-        // it is the prompt being answered (possibly a new `compact: true`
-        // request) and is excluded from the checkpoint search.
-        let trailing_user = n > 0 && turns[n - 1].role == Role::User;
-        let search_end = n - usize::from(trailing_user);
-        let checkpoint = (0..search_end)
-            .rev()
-            .find(|&i| turns[i].role == Role::User && turns[i].meta.compact);
-        let start = match checkpoint {
-            Some(i) => i,
-            None => usize::from(n > 0 && turns[0].role == Role::System),
-        };
-        (start..n)
+        let start = self.window_start();
+        (start..turns.len())
             .rev()
             .filter(|&i| turns[i].role == Role::Assistant)
             .find_map(|i| turns[i].meta.tokens)

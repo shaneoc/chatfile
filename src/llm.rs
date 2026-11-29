@@ -149,23 +149,30 @@ pub fn complete_tool_calls(messages: &mut Vec<Message>) {
 }
 
 /// Rebuild the API message list for an outgoing request from a parsed
-/// conversation, applying the context-compaction windowing rule (see §5 of
+/// conversation, applying the context-compaction windowing rule (see §5.2 of
 /// `docs/format.md`):
 ///
 /// 1. The original `**System**` section (index 0, when present) is sent
 ///    first, unchanged.
-/// 2. Let the *checkpoint* be the last `**User**` section carrying
-///    `compact: true` among the sections **before** a trailing unanswered
-///    `**User**` turn at the end of the file (a freshly appended compaction
-///    request therefore never truncates the conversation being summarized).
-///    When a checkpoint exists, the sections between the system message and
-///    the checkpoint are omitted; the window starts at the checkpoint
-///    itself (whose `**Assistant**` summary follows it). Without a
-///    checkpoint the window starts at the first non-system section.
+/// 2. Find the *boundary* (see
+///    [`crate::parser::Conversation::window_start`]): the last section
+///    carrying `compact: true` or `compact: activate`, excluding a trailing
+///    unanswered `**User**` turn that does not carry `compact: activate`
+///    (a freshly appended compaction request therefore never truncates the
+///    conversation being summarized). A `compact: activate` boundary
+///    resolves to the nearest preceding `compact: pending` section, so the
+///    staged pair (request + summary) is re-sent with no gap.
 /// 3. Every section from the window start through the end of the file is
 ///    projected to wire format (`**Tool**` turns answered, assistant tool
 ///    calls attached), so a trailing unanswered `**User**` turn — including
-///    a new `compact: true` request — is appended last.
+///    a new `compact: true` / `compact: pending` request — is appended last,
+///    and a trailing `compact: activate` turn is sent as well.
+///
+/// The §5.2 *skip rule*: while a staged `compact: pending` pair is not yet
+/// activated (the warm phase), its two sections — the pending request and
+/// its `**Assistant**` summary — are omitted from the payload, so the first
+/// warm-phase request is a strict prefix of the stage-1 summary request the
+/// server has already encoded.
 ///
 /// The leading system message carries only the file's `**System**` section
 /// content; callers overlay the hierarchical `AGENTS.md` prompt with
@@ -185,20 +192,36 @@ pub fn build_api_messages(
     if n > 0 && turns[0].role == crate::parser::Role::System {
         messages.push(Message::system(turns[0].content.clone()));
     }
-    // A trailing **User** turn has no **Assistant** reply after it, so it is
-    // the prompt being answered (possibly a new `compact: true` request) and
-    // is excluded from the checkpoint search.
-    let trailing_user = n > 0 && turns[n - 1].role == crate::parser::Role::User;
-    let search_end = n - usize::from(trailing_user);
-    let checkpoint = (0..search_end)
-        .rev()
-        .find(|&i| turns[i].role == crate::parser::Role::User && turns[i].meta.compact);
-    let start = match checkpoint {
-        Some(i) => i,
-        None => usize::from(n > 0 && turns[0].role == crate::parser::Role::System),
-    };
-    messages.extend(conv.project_turns(start..n, reasoning));
+    let skip = unactivated_pending_pairs(turns);
+    for i in conv.window_start()..n {
+        if skip.contains(&i) {
+            continue;
+        }
+        messages.extend(conv.project_turns(i..i + 1, reasoning));
+    }
     messages
+}
+
+/// The §5.2 skip rule: a `compact: pending` section that is not the file's
+/// last section, is immediately followed by its `**Assistant**` summary, and
+/// has no `compact: activate` turn after it is skipped from the payload
+/// *together with that summary* (the warm phase). Returns the section
+/// indices to omit.
+fn unactivated_pending_pairs(turns: &[parser::Turn]) -> std::collections::HashSet<usize> {
+    let n = turns.len();
+    let mut skip = std::collections::HashSet::new();
+    for i in 0..n {
+        if turns[i].meta.compact != parser::CompactState::Pending || i + 1 >= n {
+            continue;
+        }
+        let activated_later =
+            (i + 2..n).any(|j| turns[j].meta.compact == parser::CompactState::Activate);
+        if turns[i + 1].role == parser::Role::Assistant && !activated_later {
+            skip.insert(i);
+            skip.insert(i + 1);
+        }
+    }
+    skip
 }
 
 /// Insert or replace the leading `role: "system"` message with
@@ -220,10 +243,10 @@ pub fn set_system_prompt(messages: &mut Vec<Message>, system_prompt: &str) {
 // Context compaction
 // ---------------------------------------------------------------------------
 
-/// The body of the `**User** | compact: true` turn that a compaction
-/// appends: it asks the model for a handoff summary (without tool calls)
-/// that replaces the pre-checkpoint history in all future requests (§5 of
-/// `docs/format.md`).
+/// The body of the `**User** | compact: true` / `compact: pending` turn
+/// that a compaction appends: it asks the model for a handoff summary
+/// (without tool calls) that replaces the pre-window history in all future
+/// requests (§5 of `docs/format.md`).
 pub const COMPACT_INSTRUCTION: &str = "\
 The conversation above is being compacted to keep its context small. \
 Write a handoff summary of it; your reply will be kept while the older \
@@ -233,12 +256,18 @@ choices made and why; **Files** — files created or modified, with a one-\
 line note each; **Current state** — what is done and just verified; \
 **Next steps** — what remains, in order.";
 
-/// The `**User** | <timestamp> | compact: true` turn that requests a
-/// compaction of the conversation so far.
+/// The `**User** | <timestamp> | compact: <state>` turn that requests a
+/// compaction of the conversation so far: `compact: true` for an explicit,
+/// immediate checkpoint (`chatfile compact`, the TUI's `/compact`) and
+/// `compact: pending` for automatic compaction's stage 1 (§5.4 of
+/// `docs/format.md`).
 ///
 /// `custom_prompt` (e.g. `[prompts] compact` from `config.toml`) replaces
 /// [`COMPACT_INSTRUCTION`] when `Some`.
-pub fn compact_request_turn(custom_prompt: Option<&str>) -> parser::Turn {
+pub fn compact_request_turn(
+    state: parser::CompactState,
+    custom_prompt: Option<&str>,
+) -> parser::Turn {
     let content = custom_prompt
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -249,7 +278,7 @@ pub fn compact_request_turn(custom_prompt: Option<&str>) -> parser::Turn {
         meta: parser::TurnMeta {
             timestamp: Some(parser::now_timestamp()),
             tags: Vec::new(),
-            compact: true,
+            compact: state,
             length_limit_reached: false,
             content_filtered: false,
             tokens: None,
@@ -268,8 +297,8 @@ pub fn compact_request_turn(custom_prompt: Option<&str>) -> parser::Turn {
 /// the assembled response; the caller persists it as an `**Assistant**`
 /// turn via [`crate::tools::assistant_turn`].
 ///
-/// `conv` must already end with the appended `compact: true` request turn
-/// (see [`compact_request_turn`]).
+/// `conv` must already end with the appended `compact: true` or
+/// `compact: pending` request turn (see [`compact_request_turn`]).
 pub async fn run_compact(
     client: &Client,
     conv: &parser::Conversation,
@@ -496,11 +525,11 @@ pub enum StreamDelta {
     Finished(Option<String>),
 }
 
-/// Whether a conversation should be compacted automatically (§5.4 of
-/// `docs/format.md`): `true` when `context_limit` is set and `used_tokens`
-/// has reached or passed `auto_compact_percent` percent of it.
-/// `auto_compact_percent` defaults to 80 when unset; with no
-/// `context_limit` nothing ever triggers.
+/// Whether a conversation should be compacted automatically, stage 1
+/// (§5.4 of `docs/format.md`): `true` when `context_limit` is set and
+/// `used_tokens` has reached or passed `auto_compact_percent` percent of it
+/// (staging a `compact: pending` pair). `auto_compact_percent` defaults to
+/// 80 when unset; with no `context_limit` nothing ever triggers.
 pub fn should_auto_compact(
     used_tokens: u64,
     context_limit: Option<u64>,
@@ -510,6 +539,24 @@ pub fn should_auto_compact(
         return false;
     };
     let percent = auto_compact_percent.unwrap_or(80);
+    used_tokens >= limit.saturating_mul(u64::from(percent)) / 100
+}
+
+/// Whether a staged compaction should be activated, stage 2 (§5.4 of
+/// `docs/format.md`): `true` when `context_limit` is set and `used_tokens`
+/// has reached or passed `compact_activate_percent` percent of it (the
+/// outgoing turn is rewritten in place to carry `compact: activate`).
+/// `compact_activate_percent` defaults to 92 when unset; with no
+/// `context_limit` nothing ever triggers.
+pub fn should_activate_compact(
+    used_tokens: u64,
+    context_limit: Option<u64>,
+    compact_activate_percent: Option<u8>,
+) -> bool {
+    let Some(limit) = context_limit else {
+        return false;
+    };
+    let percent = compact_activate_percent.unwrap_or(92);
     used_tokens >= limit.saturating_mul(u64::from(percent)) / 100
 }
 

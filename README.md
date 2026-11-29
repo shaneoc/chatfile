@@ -141,7 +141,8 @@ api_key_env = "MY_KEY"           # name of the env var holding the key (never th
 scope = "vault"                  # default tool scope: "folder" (default) or "vault"
 tools = ["read_file", "bash"]    # optional allow-list of built-in tools
 context_limit = 262144           # model context window in tokens; enables the TUI's ctx meter
-auto_compact_percent = 80        # compact automatically at this % of context_limit (1..=100)
+auto_compact_percent = 80        # stage automatic compaction at this % of context_limit (1..=100)
+compact_activate_percent = 92    # activate the staged compaction at this % (must exceed auto_compact_percent)
 
 [profiles.cloud]
 endpoint = "https://api.example.com/v1/chat/completions"
@@ -188,11 +189,17 @@ profile sets `context_limit`, the TUI status bar shows a meter
 (`ctx: 18.4k/262k (7%)`; `ctx: 18.4k` without a limit), seeded from the
 persisted count of the most recent assistant turn in the current window and
 updated on every usage report. When that count reaches
-`auto_compact_percent` (default `80`) of `context_limit`, chatfile runs the
-same compaction as `/compact` automatically — before the first request of a
-run/submit, and mid tool-loop when a streamed response crosses the
-threshold — persisting both checkpoint turns and continuing from the
-handoff summary. See §5.4 of [docs/format.md](docs/format.md).
+`auto_compact_percent` (default `80`) of `context_limit`, chatfile stages an
+automatic compaction — before the first request of a run/submit, and mid
+tool-loop when a streamed response crosses the threshold: a
+`compact: pending` request turn and its handoff summary are persisted, and
+the conversation continues with the full history (the staged pair is skipped
+out of the payload, so warm-phase requests stay a cache-friendly prefix of
+the summary request). When the count later reaches
+`compact_activate_percent` (default `92`), the outgoing turn is rewritten in
+place to carry `compact: activate`, and every request from that point on
+starts at the staged pair, dropping the older turns from the payload. See
+§5.4 of [docs/format.md](docs/format.md).
 
 ### Sandbox behavior
 

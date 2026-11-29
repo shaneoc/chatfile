@@ -169,8 +169,10 @@ Each non-timestamp segment is `key: value`:
 - Tag order is preserved. Well-known tags: `model` (which model produced the
   turn), `thinking` (assistant-only switch for the collapsible reasoning
   block — see below and §3.4), `tool_calls` (assistant-only count of the
-  trailing Tool Call blocks — see below and §3.3), `compact` (**`**User**`-only**
-  context-compaction switch — see below and §5), `length_limit_reached` /
+  trailing Tool Call blocks — see below and §3.3), `compact` (the
+  context-compaction tag — `true` and `pending` on `**User**` headers only,
+  `activate` on `**User**` or `**Tool**` headers; see below and §5),
+  `length_limit_reached` /
   `content_filtered` (assistant-only flags recording how the response ended
   — see below and §2.5), and `tool` (the tool name) / `id` (the tool call
   id), which are **`**Tool**`-only** and required there (§3.3.2).
@@ -211,23 +213,33 @@ The `tokens` tag is special:
   `length_limit_reached`, `content_filtered`, and finally `tokens: <n>`;
   parsing lifts it out of the free-form tag list, so its position among the
   other tags is not significant.
-- The count seeds the context meter and the automatic-compaction threshold
-  (§5.4): requests are built from the window that starts at the last
-  `compact: true` checkpoint, so only the `tokens:` count of the most recent
+- The count seeds the context meter and the automatic-compaction thresholds
+  (§5.4): requests are built from the window that starts at the current
+  compaction boundary (§5.2), so only the `tokens:` count of the most recent
   assistant turn inside that window is considered.
 
-The `compact` tag is special:
+The `compact` tag is special (context compaction — see §5):
 
-- It is **only allowed on `**User**` headers**; on any other role it is a
-  header-format error (§4.3).
-- Its value must be **exactly the lowercase literal `true`**; anything else
-  (`false`, `True`, empty, …) is a header-format error (§4.3).
-- It marks the turn as a *context-compaction checkpoint*: requests built
-  from the file start their history at the **last** such turn (its
-  `**Assistant**` summary plus everything after it), dropping the turns
-  between the system message and the checkpoint (§5). A trailing unanswered
-  `compact: true` turn at the end of the file is a *request* to compact, not
-  a checkpoint.
+- Its value must be **exactly one of the lowercase literals `true`,
+  `pending`, `activate`**; anything else (`false`, `True`, `PENDING`, empty,
+  …) is a header-format error (§4.3).
+- The values are role-checked (§4.3):
+  - `compact: true` and `compact: pending` are **only allowed on
+    `**User**` headers**; a `**Tool**` header carrying either is an error.
+  - `compact: activate` is allowed on **`**User**` or `**Tool**` headers**.
+  - `**System**` and `**Assistant**` headers may never carry the tag.
+- `compact: true` marks the turn as a *context-compaction checkpoint*:
+  requests built from the file start their history at the **last** boundary
+  (a checkpoint or an activation, §5.2), dropping the turns between the
+  system message and the window start. A trailing unanswered `compact: true`
+  turn at the end of the file is a *request* to compact, not a boundary.
+- `compact: pending` marks a *staged* compaction request (automatic
+  compaction, stage 1 — §5.4). Its `**Assistant**` summary follows it, but
+  the window is **not** truncated by the pair until a `compact: activate`
+  turn appears later in the file (§5.2).
+- `compact: activate` marks the turn — a user prompt or a tool result — that
+  *activates* the nearest preceding `compact: pending` pair: from this turn
+  on, requests start their history at that pair (§5.2).
 - It is rendered right after the timestamp (before any other tags) and only
   when set; parsing lifts it out of the free-form tag list, so its position
   among the other tags is not significant.
@@ -268,6 +280,9 @@ The `length_limit_reached` and `content_filtered` tags are special:
 **Assistant** | 2026-11-23 22:42 +00:00 | model: m | tokens: 18432 ← valid (usage count)
 **Tool** | 2026-11-23 22:42 +00:00 | tool: bash | id: call_1 ← valid
 **User** | 2026-11-23 22:42 +00:00 | compact: true           ← valid (compaction checkpoint)
+**User** | 2026-11-23 22:42 +00:00 | compact: pending        ← valid (staged compaction request)
+**User** | 2026-11-23 22:42 +00:00 | compact: activate       ← valid (compaction activation)
+**Tool** | 2026-11-23 22:42 +00:00 | tool: bash | id: c1 | compact: activate ← valid (mid-loop activation)
 **Assistant** | 2026-11-23 22:42 +00:00 | length_limit_reached: true | model: m ← valid (truncated response)
 **Assistant** | model: m | content_filtered: true            ← valid (provider filter)
 
@@ -282,8 +297,9 @@ The `length_limit_reached` and `content_filtered` tags are special:
 **User** | 2026-11-23 22:42Z                          ← INVALID: 'Z' suffix
 **User** | 2026-11-23 22:42 +25:00                    ← INVALID: out-of-range offset
 **User** | : value                                    ← INVALID: empty key
-**Assistant** | 2026-11-23 22:42 +00:00 | compact: true ← INVALID: 'compact' is **User**-only
-**User** | compact: false                             ← INVALID: must be the literal 'true'
+**Assistant** | 2026-11-23 22:42 +00:00 | compact: true ← INVALID: 'compact' is **User**/**Tool**-only
+**Tool** | tool: bash | id: c1 | compact: pending      ← INVALID: 'pending' is **User**-only
+**User** | compact: false                             ← INVALID: must be 'true', 'pending', or 'activate'
 **User** | length_limit_reached: true                 ← INVALID: 'length_limit_reached' is **Assistant**-only
 **Assistant** | content_filtered: false               ← INVALID: must be the literal 'true'
 **User** | tokens: 100                                 ← INVALID: 'tokens' is **Assistant**-only
@@ -652,8 +668,9 @@ content and never triggers them.
 | `line N: unknown role in header: <text>` | Defensive: the bolded text is not one of System/User/Assistant/Tool. (Same reachability note.) | — |
 | `line N: 'thinking' metadata is only allowed on **Assistant** headers` | A `thinking:` tag appears on a `**System**`, `**User**`, or `**Tool**` header (§2.2). | `**User** \| thinking: true` |
 | `line N: 'thinking' metadata must be the literal value 'true'` | The `thinking` tag's value is not exactly the lowercase literal `true` (`false`, `True`, empty, …). | `**Assistant** \| thinking: false` |
-| `line N: 'compact' metadata is only allowed on **User** headers` | A `compact:` tag appears on a `**System**`, `**Assistant**`, or `**Tool**` header (§2.2). | `**Assistant** \| compact: true` |
-| `line N: 'compact' metadata must be the literal value 'true'` | The `compact` tag's value is not exactly the lowercase literal `true` (`false`, `True`, empty, …). | `**User** \| compact: false` |
+| `line N: 'compact' metadata is only allowed on **User** or **Tool** headers` | A `compact:` tag appears on a `**System**` or `**Assistant**` header (§2.2). | `**Assistant** \| compact: true` |
+| `line N: 'compact: true' and 'compact: pending' are only allowed on **User** headers` | A `**Tool**` header carries `compact: true` or `compact: pending`; on `**Tool**` headers only `compact: activate` is allowed (§2.2). | `**Tool** \| tool: bash \| id: c1 \| compact: true` |
+| `line N: 'compact' metadata must be 'true', 'pending', or 'activate'` | The `compact` tag's value is not exactly one of the lowercase literals `true`, `pending`, `activate` (`false`, `True`, `PENDING`, empty, …). | `**User** \| compact: false` |
 | `line N: 'length_limit_reached' metadata is only allowed on **Assistant** headers` | A `length_limit_reached:` tag appears on a `**System**`, `**User**`, or `**Tool**` header (§2.2). | `**User** \| length_limit_reached: true` |
 | `line N: 'length_limit_reached' metadata must be the literal value 'true'` | The `length_limit_reached` tag's value is not exactly the lowercase literal `true` (`false`, `True`, empty, …). | `**Assistant** \| length_limit_reached: false` |
 | `line N: 'content_filtered' metadata is only allowed on **Assistant** headers` | A `content_filtered:` tag appears on a `**System**`, `**User**`, or `**Tool**` header (§2.2). | `**Tool** \| content_filtered: true` |
@@ -697,7 +714,7 @@ All of these apply to a `**Assistant**` section whose header carries
 
 ---
 
-## 5. Context compaction (`compact: true`)
+## 5. Context compaction (`compact`)
 
 Long conversations outgrow a model's useful context window. Compaction
 replaces the early history with a model-written handoff summary while the
@@ -705,22 +722,45 @@ file itself stays complete: `parse()` and `to_markdown()` never drop
 anything (UI viewers keep the full history), and only the *API message list*
 is windowed.
 
-### 5.1 Checkpoints and requests
+Automatic compaction is **two-stage and delayed** (§5.4): the summary is
+*staged* well before the context window is full (`compact: pending`, at
+`auto_compact_percent`, default 80%), and only *activated* — older turns
+dropped from the sent payload — once the context reaches
+`compact_activate_percent` (default 92%). In between, requests send the full
+history minus the staged pair, so the payload stays aligned with what the
+server has already encoded and each request adds only new tokens. Explicit compaction (`chatfile compact`,
+the TUI's `/compact`) remains a single-stage, immediate `compact: true`
+checkpoint (§5.3).
 
-A `**User**` section may carry `compact: true` (§2.2). Two kinds of such
-turns exist:
+### 5.1 Checkpoints, pending pairs, and activations
 
-- A **checkpoint**: a `compact: true` turn that is not the file's last
-  section. Every request built from the file starts its history at the
-  **last** checkpoint, so the turns between the system message and the
-  checkpoint are sent to no one and cost no context. In practice a
-  checkpoint is a request the model has already answered with its handoff
-  summary.
-- A **request**: a `compact: true` turn that is the file's last section —
-  the output of `chatfile compact <file>` or the TUI's `/compact`, which
-  appends it and asks the model to write the summary. Being the last section
-  is exactly what excludes it from the checkpoint search (§5.2), so a
-  freshly appended request never truncates the conversation being summarized.
+A `**User**` section may carry `compact: true` or `compact: pending` (§2.2);
+a `**User**` or `**Tool**` section may carry `compact: activate`:
+
+- A **checkpoint**: an answered `compact: true` turn — the request plus the
+  `**Assistant**` handoff summary that follows it. It is a *boundary*: every
+  request built from the file starts its history at the **last** boundary
+  (§5.2), so the turns between the system message and the boundary are sent
+  to no one and cost no context.
+- A **request**: a `compact: true` or `compact: pending` turn that is the
+  file's last section — the output of `chatfile compact <file>` or the TUI's
+  `/compact` (a `compact: true` request), or of automatic compaction's stage
+  1 (a `compact: pending` request), which appends it and asks the model to
+  write the summary. Being the last section is exactly what excludes it from
+  the boundary search (§5.2), so a freshly appended request never truncates
+  the conversation being summarized.
+- A **pending pair**: an answered `compact: pending` turn — the staged
+  request plus its `**Assistant**` summary. While no `compact: activate`
+  turn appears later in the file, the pair is **not** a boundary: requests
+  keep the full history (from the previous boundary, or from the start) but
+  skip the pair out of the payload (the *warm phase*, §5.2 and §5.4). The
+  TUI's status bar shows a `compaction pending` note while a pair is staged.
+- An **activation**: a `compact: activate` turn — the user's new prompt
+  (a `**User**` turn) or the last tool result of the active turn (a
+  `**Tool**` turn), rewritten in place when stage 2 fires (§5.4). It is a
+  boundary that resolves to its **nearest preceding** `compact: pending`
+  turn: from the activation on, requests start their history at the pending
+  pair (request + summary), with no gap.
 
 ### 5.2 API message reconstruction
 
@@ -733,18 +773,39 @@ Every outgoing `/v1/chat/completions` request (`run`, the TUI, and
    content with the hierarchical prompt (the system section plus every
    `AGENTS.md` from the file's directory up to the vault root), so the wire
    message is identical to what pre-compaction requests sent.
-2. **Find the checkpoint.** Among all sections *before* a trailing
-   unanswered `**User**` turn at the end of the file, take the **last**
-   `**User**` section with `compact: true`. Excluding the trailing turn is
-   what keeps a freshly appended compaction *request* from truncating the
-   very conversation being summarized. If no such section exists, the window
-   starts at the first non-`System` section (i.e. everything after the
-   system message).
+2. **Find the boundary.** Take the **last** section whose `compact` value
+   is `true` or `activate` — among all sections, *except* a trailing
+   unanswered `**User**` turn at the end of the file that does not carry
+   `compact: activate`. Excluding the other trailing `**User**` turns is
+   what keeps a freshly appended compaction *request* (a `compact: true` or
+   `compact: pending` turn being answered) from truncating the very
+   conversation being summarized; a trailing `compact: activate` turn is
+   not excluded, because it *is* the boundary for the request it rides on.
+   The boundary's kind sets the window start:
+   - `compact: true` — the window starts **at the boundary**.
+   - `compact: activate` — the window starts at the **nearest preceding**
+     `compact: pending` section, so the pending pair (request + summary) is
+     re-sent with no gap. If no such section exists (a hand-edited file),
+     the window starts at the activation turn itself.
+   - No boundary — the window starts at the first non-`System` section (i.e.
+     everything after the system message).
 3. **Window and append.** Send every section from the window start through
    the end of the file, projected to wire format as usual (`**Tool**` turns
    answered, assistant tool calls attached). A trailing unanswered `**User**`
-   turn — including a new `compact: true` request — is therefore always the
-   last message.
+   turn — including a new `compact: true` / `compact: pending` request — is
+   therefore always the last message, and a trailing `compact: activate`
+   turn is sent as well.
+
+The *skip rule* (the warm phase, §5.4): a `compact: pending` section that is
+not the file's last section, is immediately followed by its `**Assistant**`
+summary, and has no later `compact: activate` section is **not** a boundary
+and is skipped out of the payload *together with that summary*. Skipping is
+what keeps the warm phase cache-friendly: the stage-1 summary request sent
+the full history plus the pending request last, and a warm-phase request
+re-sends that same history — a strict prefix of the stage-1 request, the
+(now repositioned) pair excepted — so the server's KV cache keeps paying
+off and each later warm-phase request extends the previous one by only the
+new turns.
 
 Dangling tool calls are then repaired (`llm::complete_tool_calls`) exactly
 as for unwindowed requests.
@@ -757,6 +818,14 @@ Example. For a file with sections `System`, `U1`, `A1`, `U2 (compact)`,
 | a normal turn (appending `U4`) | `U2, A2, U3, A3, U4` (`U1, A1` omitted) |
 | `compact` (appending `U4 (compact)`) | `U2, A2, U3, A3, U4 (compact)` — the model's reply `A4` becomes the new checkpoint for all future requests |
 | a file with no `compact: true` turns | every section after the system message (no windowing) |
+
+Two-stage example. For a file with sections `System`, `U1`, `A1`,
+`U2 (compact: pending)`, `A2 (summary)`, `U3`, `A3`:
+
+| Request built for | Sections sent after the system message |
+| ----------------- | -------------------------------------- |
+| the warm phase (appending `U4`) | `U1, A1, U3, A3, U4` — full history with the staged pair `U2, A2` skipped out of the payload (not a boundary yet) |
+| stage 2 firing on `U4` (rewritten in place to `compact: activate`) | `U2, A2, U3, A3, U4 (activate)` — the window starts at the pending pair; `U1, A1` are dropped |
 
 ### 5.3 `chatfile compact` and `/compact`
 
@@ -782,32 +851,56 @@ the sent messages are windowed.
 
 When the active profile sets `context_limit` (a positive integer token count,
 `config.toml`), chatfile compacts automatically instead of waiting for a
-manual `/compact`:
+manual `/compact`. Compaction is **two-stage and delayed**, so the history
+is not truncated while the server's KV cache for the full context is still
+warm:
 
 - The estimate is the `tokens: <n>` count (§2.2) of the most recent
-  `**Assistant**` turn inside the current window — i.e. after the last
-  `compact: true` checkpoint, or from the start of the file when there is no
-  checkpoint. Requests ask the endpoint for per-response usage
+  `**Assistant**` turn inside the current window — i.e. from the current
+  boundary (§5.2) onward — for a pre-turn trigger, and the streamed
+  `usage` (`total_tokens`) of the response that just issued tool calls for
+  a mid-tool-loop trigger. Requests ask the endpoint for per-response usage
   (`stream_options: { "include_usage": true }`), and every persisted
   assistant turn that receives a count carries it in its header.
-- Compaction triggers when `used_tokens ≥ context_limit ×
-  auto_compact_percent / 100`, where `auto_compact_percent` (default `80`)
-  is the profile's threshold percentage (`1..=100`). With no `context_limit`
-  set, nothing ever triggers.
+- Two thresholds (profile keys, each `1..=100`): `auto_compact_percent`
+  (default `80`) — stage the compaction when `used_tokens ≥ context_limit ×
+  auto_compact_percent / 100`; and `compact_activate_percent` (default
+  `92`) — activate it when `used_tokens ≥ context_limit ×
+  compact_activate_percent / 100`. Validation requires
+  `auto_compact_percent < compact_activate_percent` on the *resolved*
+  values (an unset key counts its default: `80` and `92`). With no
+  `context_limit` set, nothing ever triggers.
 - Two trigger points: **pre-turn** (before the first request of a `run` or a
   TUI submission, using the persisted count) and **mid-tool-loop** (inside
   the tool loop, after an assistant tool-call response and its tool results
   have been persisted, using the streamed `usage` of that response).
-- A trigger runs exactly what `/compact` runs: it appends the
-  `compact: true` request turn, streams one assistant summary (no tool
-  loop), and appends it — both turns persisted to the file. The loop then
-  rebuilds its message list from the checkpointed window and continues.
+- **Stage 1 — stage.** When the estimate has reached `auto_compact_percent`
+  and no pending pair is staged yet (the file's last `compact` marker, if
+  any, is not a `compact: pending` turn): append a
+  `**User** | <timestamp> | compact: pending` request turn (persisted before
+  the model is called, so a failed run leaves a well-formed file), stream
+  one assistant summary (no tool loop), and append it as an
+  `**Assistant**` turn. The request is windowed by §5.2 — the whole current
+  window, plus the request as its last message.
+- **Warm phase.** While the staged pair is unactivated, requests send the
+  full history with the pair skipped out of the payload (§5.2 skip rule) —
+  so the first warm-phase request is a strict prefix of the stage-1 summary
+  request, and each later one extends the previous by only the new turns.
+  The TUI's status bar shows a `compaction pending` note next to the context
+  meter while a pair is staged.
+- **Stage 2 — activate.** When the estimate has reached
+  `compact_activate_percent` and a pending pair is staged: the outgoing turn
+  is rewritten in place to carry `compact: activate` — the trailing
+  `**User**` prompt for a pre-turn trigger, the last `**Tool**` result for a
+  mid-tool-loop trigger. No new turn is appended: the activation rides on a
+  message that was already going to be sent. The next request is windowed at
+  the pending pair (§5.2), and the older turns are dropped from the payload.
+  A mid-tool-loop loop then rebuilds its message list from the activated
+  window and continues.
 - Pre-turn, if the file ends with an unanswered, non-`compact` `**User**`
-  turn (the prompt about to be answered), that turn would land *before* the
-  new checkpoint and be dropped from the windowed request; it is therefore
-  moved to after the summary. Compaction runs first — so the handoff
-  request covers the prompt, too — and the file is then rewritten with the
-  turn at the end. The next request asks the model to answer the prompt
-  with the handoff summary as context. If the run aborts mid-compaction,
-  the prompt stays in the file ahead of the unanswered `compact: true`
-  request instead of being lost.
+  turn (the prompt about to be answered), stage 1 would land the new request
+  *behind* it; that turn is therefore moved to after the summary (the file
+  is rewritten with the turn at the end). Stage 1 runs *before* the move, so
+  the handoff request covers the prompt too, and an aborted run leaves the
+  prompt in the file (ahead of the unanswered `compact: pending` request)
+  instead of losing it.

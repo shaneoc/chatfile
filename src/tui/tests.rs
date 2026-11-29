@@ -30,6 +30,7 @@ fn test_app() -> App {
         compact_prompt: None,
         context_limit: None,
         auto_compact_percent: None,
+        compact_activate_percent: None,
         context_used: None,
         last_usage: None,
         input: String::new(),
@@ -114,6 +115,30 @@ fn render_status_bar_shows_context_meter_without_limit() {
 }
 
 #[test]
+fn render_status_bar_shows_staged_compaction_note() {
+    let mut app = test_app();
+    // A staged `compact: pending` pair (request + summary).
+    app.conv = parser::parse(
+        "**User** | 2026-11-22 14:30 +00:00\n\nHello there!\n\n---\n\
+         **Assistant** | 2026-11-22 14:31 +00:00 | model: test-model\n\nHi\n\n---\n\
+         **User** | compact: pending\n\nsummarize so far\n\n---\n\
+         **Assistant** | 2026-11-22 14:32 +00:00 | model: test-model | tokens: 90000\n\nsummary\n",
+    )
+    .unwrap();
+    app.context_used = Some(18432);
+    app.context_limit = Some(262144);
+    let screen = render(&app, 120, 24).join("\n");
+    assert!(screen.contains("(compaction pending)"), "{screen}");
+
+    // Without a staged pair the note is absent.
+    let mut app = test_app();
+    app.context_used = Some(18432);
+    app.context_limit = Some(262144);
+    let screen = render(&app, 120, 24).join("\n");
+    assert!(!screen.contains("(compaction pending)"), "{screen}");
+}
+
+#[test]
 fn render_narrow_20x10_no_panic() {
     let mut app = test_app();
     app.input = "a very long input line that must wrap in a narrow pane".into();
@@ -151,7 +176,7 @@ fn render_persisted_turn_splits_reasoning_from_answer() {
         meta: parser::TurnMeta {
             timestamp: Some("2026-11-23 00:00 +00:00".into()),
             tags: vec![("thinking".into(), "true".into())],
-            compact: false,
+            compact: parser::CompactState::None,
             length_limit_reached: false,
             content_filtered: false,
             tokens: None,

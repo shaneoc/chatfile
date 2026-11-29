@@ -193,8 +193,9 @@ async fn run(
         config.resolve_max_output_tokens(cli_max_output_tokens, conv.frontmatter.max_output_tokens);
 
     // `build_api_messages` applies the compaction windowing (§5 of
-    // docs/format.md: a `compact: true` **User** checkpoint truncates the
-    // earlier history) and projects the surviving turns (assistant tool
+    // docs/format.md: the last `compact: true` / `compact: activate`
+    // boundary truncates the earlier history) and projects the surviving
+    // turns (assistant tool
     // calls ride on the assistant message; `**Tool**` turns become
     // `role: "tool"` messages). `set_system_prompt` overlays the
     // hierarchical AGENTS.md prompt on the leading system message, and
@@ -207,11 +208,14 @@ async fn run(
     let client = llm::Client::new(endpoint, model.clone(), api_key)
         .with_max_output_tokens(max_output_tokens);
 
-    // Automatic compaction (§5.4 of docs/format.md): when the active
-    // profile sets `context_limit` and the persisted `tokens:` count of the
-    // most recent assistant turn in the window has reached the threshold,
-    // compact before the first request so it starts from the handoff
-    // summary (both checkpoint turns are persisted to the file).
+    // Automatic compaction (§5.4 of docs/format.md), two-stage: when the
+    // active profile sets `context_limit` and the persisted `tokens:` count
+    // of the most recent assistant turn in the window has reached
+    // `auto_compact_percent`, a `compact: pending` pair is staged (request +
+    // handoff summary persisted to the file, history still sent); when a
+    // staged pair reaches `compact_activate_percent`, the trailing user
+    // prompt is rewritten in place to carry `compact: activate` so the
+    // request is windowed at the pair.
     let auto_compact = config
         .active_profile()
         .and_then(|p| p.context_limit)
@@ -219,6 +223,9 @@ async fn run(
             file: file.to_path_buf(),
             context_limit: Some(limit),
             auto_compact_percent: config.active_profile().and_then(|p| p.auto_compact_percent),
+            compact_activate_percent: config
+                .active_profile()
+                .and_then(|p| p.compact_activate_percent),
             system_prompt: system_prompt.clone(),
             compact_prompt: config.prompts.compact.clone(),
             model: model.clone(),
@@ -227,13 +234,17 @@ async fn run(
         if let Some(new_conv) =
             tools::pre_turn_auto_compact(&client, ac, &tool_config, &conv, |ev| match ev {
                 tools::LoopEvent::CompactionStart => {
-                    eprintln!("[chatfile] context limit reached; compacting before the turn");
+                    eprintln!("[chatfile] context limit reached; staging compaction before the turn");
                     true
                 }
                 tools::LoopEvent::CompactionDone { tokens } => {
                     if let Some(t) = tokens {
-                        eprintln!("[chatfile] compacted; context now at {t} tokens");
+                        eprintln!("[chatfile] staged compaction; context now at {t} tokens");
                     }
+                    true
+                }
+                tools::LoopEvent::CompactActivated => {
+                    eprintln!("[chatfile] compaction activated; the request is now windowed at the staged pair");
                     true
                 }
                 _ => true,
@@ -283,13 +294,17 @@ async fn run(
                 true
             }
             CompactionStart => {
-                eprintln!("[chatfile] context limit reached; compacting…");
+                eprintln!("[chatfile] context limit reached; staging compaction…");
                 true
             }
             CompactionDone { tokens } => {
                 if let Some(t) = tokens {
-                    eprintln!("[chatfile] compacted; context now at {t} tokens");
+                    eprintln!("[chatfile] staged compaction; context now at {t} tokens");
                 }
+                true
+            }
+            CompactActivated => {
+                eprintln!("[chatfile] compaction activated; rebuilding from the staged pair");
                 true
             }
             ResponseEnd {
@@ -392,7 +407,10 @@ async fn compact(
             file.display()
         );
     }
-    let request = llm::compact_request_turn(config.prompts.compact.as_deref());
+    let request = llm::compact_request_turn(
+        parser::CompactState::Active,
+        config.prompts.compact.as_deref(),
+    );
     tools::append_turn(file, &request)?;
     conv.turns.push(request);
 

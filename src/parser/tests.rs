@@ -56,7 +56,7 @@ exit code 0
         TurnMeta {
             timestamp: Some("2026-11-22 14:30 +00:00".into()),
             tags: vec![],
-            compact: false,
+            compact: CompactState::None,
             length_limit_reached: false,
             content_filtered: false,
             tokens: None,
@@ -69,7 +69,7 @@ exit code 0
         TurnMeta {
             timestamp: Some("2026-11-22 14:31 +00:00".into()),
             tags: vec![("model".into(), "local-model".into())],
-            compact: false,
+            compact: CompactState::None,
             length_limit_reached: false,
             content_filtered: false,
             tokens: None,
@@ -188,7 +188,7 @@ fn parse_header_tags_without_timestamp_ok() {
                 ("model".into(), "m1".into()),
                 ("endpoint".into(), "local".into()),
             ],
-            compact: false,
+            compact: CompactState::None,
             length_limit_reached: false,
             content_filtered: false,
             tokens: None,
@@ -242,7 +242,7 @@ fn parse_metadata_optional_variants() {
         TurnMeta {
             timestamp: Some("2026-11-22 14:30 +00:00".into()),
             tags: vec![],
-            compact: false,
+            compact: CompactState::None,
             length_limit_reached: false,
             content_filtered: false,
             tokens: None,
@@ -259,7 +259,7 @@ fn parse_metadata_optional_variants() {
                 ("model".into(), "m1".into()),
                 ("endpoint".into(), "local".into())
             ],
-            compact: false,
+            compact: CompactState::None,
             length_limit_reached: false,
             content_filtered: false,
             tokens: None,
@@ -279,7 +279,7 @@ fn parse_metadata_optional_variants() {
                 ("model".into(), "unsloth/Qwen:Q8".into()),
                 ("note".into(), "a: b".into()),
             ],
-            compact: false,
+            compact: CompactState::None,
             length_limit_reached: false,
             content_filtered: false,
             tokens: None,
@@ -409,7 +409,7 @@ fn serialize_canonical_form() {
                 meta: TurnMeta {
                     timestamp: Some("2026-11-22 14:30 +00:00".into()),
                     tags: vec![],
-                    compact: false,
+                    compact: CompactState::None,
                     length_limit_reached: false,
                     content_filtered: false,
                     tokens: None,
@@ -813,7 +813,7 @@ fn turn_meta_render() {
     let meta = TurnMeta {
         timestamp: Some("2026-11-22 14:30 +00:00".into()),
         tags: vec![("model".into(), "m".into()), ("flag".into(), String::new())],
-        compact: false,
+        compact: CompactState::None,
         length_limit_reached: false,
         content_filtered: false,
         tokens: None,
@@ -954,7 +954,7 @@ fn thinking_conv(reasoning: &str, answer: &str) -> Conversation {
                 meta: TurnMeta {
                     timestamp: None,
                     tags: vec![("thinking".into(), "true".into())],
-                    compact: false,
+                    compact: CompactState::None,
                     length_limit_reached: false,
                     content_filtered: false,
                     tokens: None,
@@ -1218,7 +1218,7 @@ fn tool_turn_fixture(name: &str, id: &str, output: &str) -> Turn {
         meta: TurnMeta {
             timestamp: Some("2026-11-22 14:31 +00:00".into()),
             tags: vec![("tool".into(), name.into()), ("id".into(), id.into())],
-            compact: false,
+            compact: CompactState::None,
             length_limit_reached: false,
             content_filtered: false,
             tokens: None,
@@ -1316,7 +1316,7 @@ fn parse_tool_turn_rejects_malformed() {
         meta: TurnMeta {
             timestamp: None,
             tags: vec![("tool".into(), "bash".into())],
-            compact: false,
+            compact: CompactState::None,
             length_limit_reached: false,
             content_filtered: false,
             tokens: None,
@@ -1341,7 +1341,7 @@ fn parse_tool_turn_rejects_malformed() {
         meta: TurnMeta {
             timestamp: None,
             tags: vec![("tool".into(), "bash".into()), ("id".into(), "c1".into())],
-            compact: false,
+            compact: CompactState::None,
             length_limit_reached: false,
             content_filtered: false,
             tokens: None,
@@ -1596,7 +1596,7 @@ fn assistant_turn_fixture(content: &str, calls: &[AssistantToolCall]) -> Turn {
         meta: TurnMeta {
             timestamp: Some("2026-11-22 14:31 +00:00".into()),
             tags,
-            compact: false,
+            compact: CompactState::None,
             length_limit_reached: false,
             content_filtered: false,
             tokens: None,
@@ -1698,7 +1698,7 @@ fn tool_call_with_thinking_and_content_round_trips() {
                         ("thinking".to_string(), "true".to_string()),
                         ("tool_calls".to_string(), "2".to_string()),
                     ],
-                    compact: false,
+                    compact: CompactState::None,
                     length_limit_reached: false,
                     content_filtered: false,
                     tokens: None,
@@ -1742,7 +1742,7 @@ fn tool_call_with_thinking_without_content_round_trips() {
                         ("thinking".to_string(), "true".to_string()),
                         ("tool_calls".to_string(), "1".to_string()),
                     ],
-                    compact: false,
+                    compact: CompactState::None,
                     length_limit_reached: false,
                     content_filtered: false,
                     tokens: None,
@@ -1889,7 +1889,7 @@ fn compact_round_trip_with_timestamp() {
         TurnMeta {
             timestamp: Some("2026-11-22 14:30 +00:00".into()),
             tags: vec![],
-            compact: true,
+            compact: CompactState::Active,
             length_limit_reached: false,
             content_filtered: false,
             tokens: None,
@@ -1908,7 +1908,7 @@ fn compact_round_trip_with_timestamp() {
 fn compact_round_trip_without_timestamp() {
     let input = "**User** | compact: true\n\nsummarize so far\n";
     let conv = parse(input).unwrap();
-    assert!(conv.turns[0].meta.compact);
+    assert_eq!(conv.turns[0].meta.compact, CompactState::Active);
     assert!(conv.turns[0].meta.timestamp.is_none());
     let once = to_markdown(&conv);
     assert!(once.contains("**User** | compact: true\n"), "{once}");
@@ -1919,7 +1919,7 @@ fn compact_round_trip_without_timestamp() {
 fn compact_renders_before_other_tags() {
     let input = "**User** | 2026-11-22 14:30 +00:00 | compact: true | model: m\n\nq\n";
     let conv = parse(input).unwrap();
-    assert!(conv.turns[0].meta.compact);
+    assert_eq!(conv.turns[0].meta.compact, CompactState::Active);
     assert_eq!(conv.turns[0].meta.tags, vec![("model".into(), "m".into())]);
     let once = to_markdown(&conv);
     assert!(
@@ -1930,42 +1930,93 @@ fn compact_renders_before_other_tags() {
 }
 
 #[test]
-fn compact_on_non_user_header_rejected() {
+fn compact_on_system_or_assistant_header_rejected() {
     // System on line 1.
     let err = parse("**System** | compact: true\n\nbe terse\n").unwrap_err();
     assert_eq!(
         err.to_string(),
-        "line 1: 'compact' metadata is only allowed on **User** headers"
+        "line 1: 'compact' metadata is only allowed on **User** or **Tool** headers"
     );
 
     // Assistant on line 6.
-    let input = format!("{USER_PREAMBLE}**Assistant** | compact: true\n\na\n");
+    let input = format!("{USER_PREAMBLE}**Assistant** | compact: activate\n\na\n");
     let err = parse(&input).unwrap_err();
     assert_eq!(
         err.to_string(),
-        "line 6: 'compact' metadata is only allowed on **User** headers"
-    );
-
-    // Tool on line 11.
-    let input = "**User** | 2026-11-22 14:30 +00:00\n\nq\n\n---\n**Assistant** | 2026-11-22 14:31 +00:00\n\na\n\n---\n**Tool** | compact: true\n";
-    let err = parse(input).unwrap_err();
-    assert_eq!(
-        err.to_string(),
-        "line 11: 'compact' metadata is only allowed on **User** headers"
+        "line 6: 'compact' metadata is only allowed on **User** or **Tool** headers"
     );
 }
 
 #[test]
-fn compact_non_true_value_rejected() {
+fn compact_true_or_pending_on_tool_header_rejected() {
+    // Tool on line 11.
+    for v in ["true", "pending"] {
+        let input = format!(
+            "**User** | 2026-11-22 14:30 +00:00\n\nq\n\n---\n**Assistant** | 2026-11-22 14:31 +00:00\n\na\n\n---\n**Tool** | compact: {v}\n"
+        );
+        let err = parse(&input).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "line 11: 'compact: true' and 'compact: pending' are only allowed on **User** headers",
+            "value: {v:?}"
+        );
+    }
+}
+
+#[test]
+fn compact_unknown_value_rejected() {
     for v in ["false", "TRUE", "1"] {
         let input = format!("{USER_PREAMBLE}**User** | compact: {v}\n\nhi\n");
         let err = parse(&input).unwrap_err();
         assert_eq!(
             err.to_string(),
-            "line 6: 'compact' metadata must be the literal value 'true'",
+            "line 6: 'compact' metadata must be 'true', 'pending', or 'activate'",
             "value: {v:?}"
         );
     }
+}
+
+#[test]
+fn compact_pending_and_activate_round_trip() {
+    // `pending` on a **User** header, and `activate` on both **User** and
+    // **Tool** headers (the mid-tool-loop activation), round-trip.
+    let input = "\
+**User** | 2026-11-22 14:30 +00:00 | compact: pending\n\nsummarize so far\n\n---\n\
+**Assistant** | 2026-11-22 14:31 +00:00\n\nsummary\n\n---\n\
+**Tool** | 2026-11-22 14:32 +00:00 | compact: activate | tool: read_file | id: call_1\n\n\
+<details>\n\
+<summary>Output</summary>\n\n\
+~~~~text\n\
+ok\n\
+~~~~\n\n\
+</details>\n\
+\n---\n\
+**User** | 2026-11-22 14:33 +00:00 | compact: activate\n\nnext\n";
+    let conv = parse(input).unwrap();
+    let states: Vec<_> = conv.turns.iter().map(|t| t.meta.compact).collect();
+    assert_eq!(
+        states,
+        vec![
+            CompactState::Pending,
+            CompactState::None,
+            CompactState::Activate,
+            CompactState::Activate,
+        ]
+    );
+    let once = to_markdown(&conv);
+    assert!(
+        once.contains("**User** | 2026-11-22 14:30 +00:00 | compact: pending\n"),
+        "{once}"
+    );
+    assert!(
+        once.contains("**Tool** | 2026-11-22 14:32 +00:00 | compact: activate | tool: read_file | id: call_1\n"),
+        "{once}"
+    );
+    assert!(
+        once.contains("**User** | 2026-11-22 14:33 +00:00 | compact: activate\n"),
+        "{once}"
+    );
+    assert_eq!(parse(&once).unwrap(), conv);
 }
 
 #[test]
@@ -2059,7 +2110,7 @@ fn tokens_round_trip_on_assistant_header() {
         TurnMeta {
             timestamp: Some("2026-11-23 22:42 +00:00".into()),
             tags: vec![("model".into(), "m".into())],
-            compact: false,
+            compact: CompactState::None,
             length_limit_reached: false,
             content_filtered: false,
             tokens: Some(18432),
@@ -2514,7 +2565,7 @@ fn tool_turn_body_with_extra_blanks_round_trips() {
                         ("tool".to_string(), "bash".to_string()),
                         ("id".to_string(), "c1".to_string()),
                     ],
-                    compact: false,
+                    compact: CompactState::None,
                     length_limit_reached: false,
                     content_filtered: false,
                     tokens: None,

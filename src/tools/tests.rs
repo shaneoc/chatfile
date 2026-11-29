@@ -824,7 +824,7 @@ data: {\"choices\":[],\"usage\":{\"prompt_tokens\":30,\"completion_tokens\":20,\
 data: [DONE]\n\n";
 
 #[tokio::test]
-async fn run_turn_mid_loop_auto_compaction_when_usage_crosses_threshold() {
+async fn run_turn_mid_loop_stages_auto_compaction_when_usage_crosses_threshold() {
     let dir = TempDir::new().unwrap();
     let file = dir.path().join("c.chat.md");
     std::fs::write(&file, "**User**\n\nwrite hello.txt\n").unwrap();
@@ -838,12 +838,13 @@ async fn run_turn_mid_loop_auto_compaction_when_usage_crosses_threshold() {
     let client = Client::new(url, "test-model", None);
     let cfg = config(dir.path());
     // context_limit 100 with the default 80% → threshold 80; the tool-call
-    // response reports 100 total tokens, so the loop must compact before
-    // its next request.
+    // response reports 100 total tokens, so the loop must stage a compaction
+    // (stage 1) before its next request.
     let ac = AutoCompact {
         file: file.clone(),
         context_limit: Some(100),
         auto_compact_percent: None,
+        compact_activate_percent: None,
         system_prompt: "be terse".into(),
         compact_prompt: None,
         model: "test-model".into(),
@@ -902,16 +903,17 @@ async fn run_turn_mid_loop_auto_compaction_when_usage_crosses_threshold() {
         .expect("a CompactionDone event");
     assert!(start < done, "{events:?}");
 
-    // Both checkpoint turns are persisted: the compact request and the
-    // summary (carrying its usage as the tokens: count).
+    // Both staged turns are persisted: the `compact: pending` request and
+    // the summary (carrying its usage as the tokens: count).
     let conv = parser::parse(&std::fs::read_to_string(&file).unwrap()).unwrap();
     assert_eq!(conv.turns.len(), 5);
-    assert!(conv.turns[3].meta.compact);
+    assert_eq!(conv.turns[3].meta.compact, parser::CompactState::Pending);
     assert_eq!(conv.turns[4].role, parser::Role::Assistant);
     assert_eq!(conv.turns[4].meta.tokens, Some(50));
 
-    // The follow-up request was rebuilt from the checkpoint window: the
-    // overlaid system prompt, the compact request, and the summary.
+    // The follow-up request is the warm phase: the full history with the
+    // staged pair skipped (the prompt, the assistant tool call, and its
+    // result), under the overlaid system prompt.
     let b = bodies.lock().unwrap();
     assert_eq!(b.len(), 3);
     let v: Json = serde_json::from_str(&b[2]).unwrap();
@@ -921,8 +923,140 @@ async fn run_turn_mid_loop_auto_compaction_when_usage_crosses_threshold() {
         .iter()
         .map(|m| m["role"].as_str().unwrap())
         .collect();
-    assert_eq!(roles, vec!["system", "user", "assistant"]);
-    assert_eq!(v["messages"][1]["content"], crate::llm::COMPACT_INSTRUCTION);
+    assert_eq!(roles, vec!["system", "user", "assistant", "tool"]);
+    assert_eq!(v["messages"][1]["content"], "write hello.txt");
+}
+
+#[tokio::test]
+async fn pre_turn_auto_compact_stage1_stages_pending_pair_and_moves_prompt() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("c.chat.md");
+    std::fs::write(
+        &file,
+        "**User**\n\nq1\n\n---\n\
+         **Assistant** | model: test-model | tokens: 250000\n\na1\n\n---\n\
+         **User**\n\nq2\n",
+    )
+    .unwrap();
+    let conv = parser::parse(&std::fs::read_to_string(&file).unwrap()).unwrap();
+
+    let (url, bodies) = mock_server(vec![sse(COMPACT_SUMMARY_RESPONSE)]).await;
+    let client = Client::new(url, "test-model", None);
+    let cfg = config(dir.path());
+    // context_limit 262144 with the default 80% → threshold 209715 < 250000.
+    let ac = AutoCompact {
+        file: file.clone(),
+        context_limit: Some(262144),
+        auto_compact_percent: None,
+        compact_activate_percent: None,
+        system_prompt: "be terse".into(),
+        compact_prompt: None,
+        model: "test-model".into(),
+    };
+
+    let mut events = Vec::new();
+    let new_conv = pre_turn_auto_compact(&client, &ac, &cfg, &conv, |ev| {
+        events.push(format!("{ev:?}"));
+        true
+    })
+    .await
+    .unwrap()
+    .expect("stage 1 should fire");
+
+    // The stage-1 summary request covered the full history (including the
+    // trailing prompt) plus the `compact: pending` request.
+    let b = bodies.lock().unwrap();
+    assert_eq!(b.len(), 1);
+    let v: Json = serde_json::from_str(&b[0]).unwrap();
+    let msgs = v["messages"].as_array().unwrap();
+    let roles: Vec<&str> = msgs.iter().map(|m| m["role"].as_str().unwrap()).collect();
+    assert_eq!(roles, vec!["system", "user", "assistant", "user", "user"]);
+    assert_eq!(msgs[4]["content"], crate::llm::COMPACT_INSTRUCTION);
+
+    // The staged pair is persisted, and the trailing prompt is moved to
+    // after the summary: [q1, a1, pending request, summary, q2].
+    let turns = &new_conv.turns;
+    assert_eq!(turns.len(), 5);
+    assert_eq!(turns[2].meta.compact, parser::CompactState::Pending);
+    assert_eq!(turns[2].content, crate::llm::COMPACT_INSTRUCTION);
+    assert_eq!(turns[3].role, parser::Role::Assistant);
+    assert_eq!(turns[3].meta.tokens, Some(50));
+    assert_eq!(turns[4].content, "q2");
+    assert_eq!(turns[4].meta.compact, parser::CompactState::None);
+
+    // The pair is staged, not yet activated.
+    assert!(new_conv.has_staged_pending());
+
+    // The stage-1 events wrapped the summary stream.
+    let start = events
+        .iter()
+        .position(|e| e.contains("CompactionStart"))
+        .expect("a CompactionStart event");
+    let done = events
+        .iter()
+        .position(|e| e.contains("CompactionDone"))
+        .expect("a CompactionDone event");
+    assert!(start < done, "{events:?}");
+    assert!(
+        !events.iter().any(|e| e.contains("CompactActivated")),
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn pre_turn_auto_compact_stage2_rewrites_trailing_prompt_in_place() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("c.chat.md");
+    // A staged pair whose summary carries a usage past the default 92% of
+    // 262144 (threshold 241172), with a trailing plain prompt.
+    std::fs::write(
+        &file,
+        "**User**\n\nq1\n\n---\n\
+         **Assistant** | model: test-model | tokens: 250000\n\na1\n\n---\n\
+         **User** | compact: pending\n\nsummarize so far\n\n---\n\
+         **Assistant** | model: test-model | tokens: 250000\n\nsummary\n\n---\n\
+         **User**\n\nq2\n",
+    )
+    .unwrap();
+    let conv = parser::parse(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert!(conv.has_staged_pending());
+
+    // No request is made at stage 2; the client is never used.
+    let client = Client::new("http://127.0.0.1:1/v1/chat/completions", "test-model", None);
+    let cfg = config(dir.path());
+    let ac = AutoCompact {
+        file: file.clone(),
+        context_limit: Some(262144),
+        auto_compact_percent: None,
+        compact_activate_percent: None,
+        system_prompt: "be terse".into(),
+        compact_prompt: None,
+        model: "test-model".into(),
+    };
+
+    let mut events = Vec::new();
+    let new_conv = pre_turn_auto_compact(&client, &ac, &cfg, &conv, |ev| {
+        events.push(format!("{ev:?}"));
+        true
+    })
+    .await
+    .unwrap()
+    .expect("stage 2 should fire");
+
+    // The trailing prompt was rewritten in place to carry the activation;
+    // no new turn was appended and the file matches the returned conv.
+    let last = new_conv.turns.last().unwrap();
+    assert_eq!(last.role, parser::Role::User);
+    assert_eq!(last.meta.compact, parser::CompactState::Activate);
+    assert_eq!(last.content, "q2");
+    assert_eq!(new_conv.turns.len(), conv.turns.len());
+    assert_eq!(
+        parser::parse(&std::fs::read_to_string(&file).unwrap()).unwrap(),
+        new_conv
+    );
+    // The staged state is over: the last compact marker is the activation.
+    assert!(!new_conv.has_staged_pending());
+    assert_eq!(events, vec!["CompactActivated"]);
 }
 
 // -----------------------------------------------------------------------

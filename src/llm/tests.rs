@@ -602,6 +602,19 @@ fn should_auto_compact_defaults_percent_to_80() {
     assert!(should_auto_compact(80, Some(100), None));
 }
 
+#[test]
+fn should_activate_compact_defaults_percent_to_92() {
+    // No limit: never activates, no matter the usage or percentage.
+    assert!(!should_activate_compact(u64::MAX, None, Some(1)));
+    assert!(!should_activate_compact(u64::MAX, None, None));
+    // 1000 * 92 / 100 = 920.
+    assert!(!should_activate_compact(919, Some(1000), None));
+    assert!(should_activate_compact(920, Some(1000), None));
+    // A custom percent.
+    assert!(!should_activate_compact(79, Some(100), Some(80)));
+    assert!(should_activate_compact(80, Some(100), Some(80)));
+}
+
 // ---------------------------------------------------------------------------
 // build_api_messages: the compaction windowing (§5 of docs/format.md)
 // ---------------------------------------------------------------------------
@@ -742,6 +755,105 @@ fn build_api_messages_checkpoint_without_system_section() {
             ("assistant", "summary"),
             ("user", "q3")
         ]
+    );
+}
+
+#[test]
+fn build_api_messages_warm_phase_skips_unactivated_pending_pair() {
+    // Stage 1 has staged the pair (request + summary) but nothing activated
+    // it: the warm-phase request sends the full history *minus* the pair,
+    // so it stays a strict prefix of the stage-1 summary request.
+    let c = conv(
+        "\
+**System**\n\nbe terse\n\n---\n\
+**User**\n\nq1\n\n---\n\
+**Assistant** | model: m\n\na1\n\n---\n\
+**User** | compact: pending\n\nsummarize\n\n---\n\
+**Assistant** | model: m\n\nsummary\n\n---\n\
+**User**\n\nq4\n",
+    );
+    assert_eq!(
+        pairs(&build_api_messages(&c, ReasoningHistory::None)),
+        vec![
+            ("system", "be terse"),
+            ("user", "q1"),
+            ("assistant", "a1"),
+            ("user", "q4"),
+        ]
+    );
+}
+
+#[test]
+fn build_api_messages_activate_resolves_to_preceding_pending() {
+    // Stage 2 marked the outgoing prompt `compact: activate`: the window
+    // starts at the nearest preceding `compact: pending` section, so the
+    // staged pair is re-sent with no gap (and the skip rule no longer
+    // applies).
+    let c = conv(
+        "\
+**System**\n\nbe terse\n\n---\n\
+**User**\n\nq1\n\n---\n\
+**Assistant** | model: m\n\na1\n\n---\n\
+**User** | compact: pending\n\nsummarize\n\n---\n\
+**Assistant** | model: m\n\nsummary\n\n---\n\
+**User** | compact: activate\n\nq4\n",
+    );
+    assert_eq!(
+        pairs(&build_api_messages(&c, ReasoningHistory::None)),
+        vec![
+            ("system", "be terse"),
+            ("user", "summarize"),
+            ("assistant", "summary"),
+            ("user", "q4"),
+        ]
+    );
+}
+
+#[test]
+fn build_api_messages_trailing_tool_activate_is_the_boundary() {
+    // The mid-tool-loop activation rides on the last `**Tool**` result:
+    // the trailing `compact: activate` is the boundary itself, resolving to
+    // the staged pair.
+    let c = conv(
+        "\
+**System**\n\nbe terse\n\n---\n\
+**User**\n\nq1\n\n---\n\
+**Assistant** | model: m\n\na1\n\n---\n\
+**User** | compact: pending\n\nsummarize\n\n---\n\
+**Assistant** | model: m\n\nsummary\n\n---\n\
+**Tool** | compact: activate | tool: read_file | id: call_1\n\n\
+<details>\n\
+<summary>Output</summary>\n\n\
+~~~~text\n\
+ok\n\
+~~~~\n\n\
+</details>\n",
+    );
+    assert_eq!(
+        pairs(&build_api_messages(&c, ReasoningHistory::None)),
+        vec![
+            ("system", "be terse"),
+            ("user", "summarize"),
+            ("assistant", "summary"),
+            ("tool", "ok"),
+        ]
+    );
+}
+
+#[test]
+fn build_api_messages_trailing_pending_request_sends_full_history() {
+    // A trailing unanswered `compact: pending` request (an interrupted
+    // stage 1, or the request being answered right now) is not a boundary:
+    // the whole history is sent, request last, with nothing skipped.
+    let c = conv(
+        "\
+**User**\n\nq1\n\n---\n\
+**Assistant** | model: m\n\na1\n\n---\n\
+**User** | compact: pending\n\nsummarize\n",
+    );
+    assert_eq!(
+        pairs(&build_api_messages(&c, ReasoningHistory::None)),
+        vec![("user", "q1"), ("assistant", "a1"), ("user", "summarize")]
     );
 }
 

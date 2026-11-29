@@ -120,7 +120,7 @@ data: [DONE]\n\n";
     let conv = parser::parse(&after).unwrap();
     assert_eq!(conv.turns.len(), 6);
     assert_eq!(conv.turns[4].role, parser::Role::User);
-    assert!(conv.turns[4].meta.compact);
+    assert_eq!(conv.turns[4].meta.compact, parser::CompactState::Active);
     assert_eq!(conv.turns[4].content, llm::COMPACT_INSTRUCTION);
     assert_eq!(conv.turns[5].role, parser::Role::Assistant);
     assert!(conv.turns[5].content.contains("Goal"));
@@ -248,7 +248,8 @@ data: [DONE]\n\n";
 
     run(&file, None, &config).await.unwrap();
 
-    // Two requests: the compaction, then the turn rebuilt from the window.
+    // Two requests: the stage-1 compaction summary, then the warm-phase
+    // turn (full history with the staged pair skipped out).
     let bodies = bodies.lock().unwrap();
     assert_eq!(bodies.len(), 2);
     let v0: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
@@ -266,16 +267,17 @@ data: [DONE]\n\n";
     let v1: serde_json::Value = serde_json::from_str(&bodies[1]).unwrap();
     let msgs1 = v1["messages"].as_array().unwrap();
     let roles1: Vec<&str> = msgs1.iter().map(|m| m["role"].as_str().unwrap()).collect();
+    // Warm phase: the full history with the staged pair (request + summary)
+    // skipped out of the payload.
     assert_eq!(roles1, vec!["system", "user", "assistant", "user"]);
-    // Window = [compact request, summary, the moved prompt].
-    assert_eq!(msgs1[1]["content"], llm::COMPACT_INSTRUCTION);
-    assert!(msgs1[2]["content"].as_str().unwrap().contains("Goal"));
+    assert_eq!(msgs1[1]["content"], "q1");
+    assert_eq!(msgs1[2]["content"], "a1");
     assert_eq!(msgs1[3]["content"], "q2");
 
-    // File: history, checkpoint pair, the moved prompt, and the reply.
+    // File: history, the staged pair, the moved prompt, and the reply.
     let conv = parser::parse(&std::fs::read_to_string(&file).unwrap()).unwrap();
     assert_eq!(conv.turns.len(), 7);
-    assert!(conv.turns[3].meta.compact);
+    assert_eq!(conv.turns[3].meta.compact, parser::CompactState::Pending);
     assert_eq!(conv.turns[4].role, parser::Role::Assistant);
     assert_eq!(conv.turns[4].meta.tokens, Some(50));
     assert_eq!(conv.turns[5].content, "q2");

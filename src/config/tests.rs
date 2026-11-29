@@ -397,8 +397,10 @@ fn load_out_of_range_auto_compact_percent_is_rejected() {
             "unexpected error for {v}: {err}"
         );
     }
-    // The boundaries are accepted.
-    for v in [1, 100] {
+    // The boundaries are accepted — but 100 would no longer be: stage 2
+    // must fire strictly after stage 1, and an unset
+    // `compact_activate_percent` resolves to the default of 92.
+    for v in [1, 91] {
         let dir = TempDir::new().unwrap();
         let file = dir.path().join("config.toml");
         std::fs::write(&file, format!("[profiles.p]\nauto_compact_percent = {v}\n")).unwrap();
@@ -408,6 +410,64 @@ fn load_out_of_range_auto_compact_percent_is_rejected() {
                 .profiles["p"]
                 .auto_compact_percent,
             Some(v)
+        );
+    }
+}
+
+#[test]
+fn load_compact_activate_percent_parses_and_validates() {
+    // Parses; an unset key stays `None` (the default of 92 applies at use
+    // time, not in the config).
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("config.toml");
+    std::fs::write(
+        &file,
+        "[profiles.a]\ncontext_limit = 262144\nauto_compact_percent = 75\n\
+         compact_activate_percent = 90\n\
+         [profiles.b]\ncontext_limit = 32768\n",
+    )
+    .unwrap();
+    let config = AppConfig::load_from(&[file.to_path_buf()]).unwrap();
+    assert_eq!(config.profiles["a"].compact_activate_percent, Some(90));
+    assert_eq!(config.profiles["b"].compact_activate_percent, None);
+
+    // Out of range is rejected.
+    for v in [0, 101] {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("config.toml");
+        std::fs::write(
+            &file,
+            format!("[profiles.p]\ncompact_activate_percent = {v}\n"),
+        )
+        .unwrap();
+        let err = AppConfig::load_from(&[file.to_path_buf()]).unwrap_err();
+        assert!(
+            err.to_string().contains("compact_activate_percent"),
+            "unexpected error for {v}: {err}"
+        );
+    }
+
+    // Stage 2 must fire strictly after stage 1, resolved defaults
+    // included: auto 91 passes against the default activate of 92, but
+    // auto 92 (or any activate at/below the default auto of 80) does not.
+    let load = |toml: &str| -> Result<AppConfig, anyhow::Error> {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("config.toml");
+        std::fs::write(&file, format!("[profiles.p]\n{toml}")).unwrap();
+        AppConfig::load_from(&[file.to_path_buf()])
+    };
+    assert!(load("auto_compact_percent = 91\n").is_ok());
+    assert!(load("compact_activate_percent = 81\n").is_ok());
+    for toml in [
+        "auto_compact_percent = 92\n",
+        "auto_compact_percent = 95\n",
+        "compact_activate_percent = 80\n",
+        "auto_compact_percent = 90\ncompact_activate_percent = 90\n",
+    ] {
+        let err = load(toml).unwrap_err();
+        assert!(
+            err.to_string().contains("compact_activate_percent"),
+            "expected a validation error for {toml:?}, got: {err}"
         );
     }
 }
@@ -482,6 +542,7 @@ fn profiled_config() -> AppConfig {
             tools: None,
             context_limit: None,
             auto_compact_percent: None,
+            compact_activate_percent: None,
         },
     );
     AppConfig {

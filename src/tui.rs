@@ -60,14 +60,18 @@ enum StreamEvent {
         name: String,
         output: String,
     },
-    /// Automatic compaction has started (§5.4 of `docs/format.md`): the
-    /// `compact: true` request turn is persisted and the summary is
+    /// Automatic compaction stage 1 has started (§5.4 of `docs/format.md`):
+    /// the `compact: pending` request turn is persisted and the summary is
     /// streaming.
     CompactionStarted,
-    /// Automatic compaction finished; both checkpoint turns are persisted.
-    /// `tokens` is the summary response's total usage when reported (the
-    /// new context size).
+    /// Automatic compaction stage 1 finished; the staged pair (request +
+    /// summary) is persisted. `tokens` is the summary response's total
+    /// usage when reported (the new context size).
     CompactionDone { tokens: Option<u64> },
+    /// Automatic compaction stage 2 (§5.4 of `docs/format.md`): the staged
+    /// `compact: pending` pair was activated — the outgoing turn now
+    /// carries `compact: activate` and the file was re-saved.
+    CompactActivated,
     /// The whole turn finished successfully.
     Done,
     /// The turn failed with an error message.
@@ -103,9 +107,14 @@ pub struct App {
     /// `context_limit`); `None` disables the limit part of the context
     /// meter and automatic compaction (§5.4 of `docs/format.md`).
     pub context_limit: Option<u64>,
-    /// Percentage of `context_limit` at which to auto-compact (the active
-    /// profile's `auto_compact_percent`); `None` keeps the default of 80.
+    /// Percentage of `context_limit` at which to stage an automatic
+    /// compaction, stage 1 (the active profile's `auto_compact_percent`);
+    /// `None` keeps the default of 80.
     pub auto_compact_percent: Option<u8>,
+    /// Percentage of `context_limit` at which to activate a staged
+    /// automatic compaction, stage 2 (the active profile's
+    /// `compact_activate_percent`); `None` keeps the default of 92.
+    pub compact_activate_percent: Option<u8>,
     /// The context size in tokens shown by the status-bar meter: seeded
     /// from the persisted `tokens:` count of the most recent assistant turn
     /// in the window ([`parser::Conversation::last_assistant_tokens_in_window`])
@@ -193,6 +202,7 @@ impl App {
             compact_prompt,
             context_limit: profile.and_then(|p| p.context_limit),
             auto_compact_percent: profile.and_then(|p| p.auto_compact_percent),
+            compact_activate_percent: profile.and_then(|p| p.compact_activate_percent),
             context_used,
             last_usage: None,
             input: String::new(),
@@ -366,7 +376,7 @@ impl App {
             let meta = parser::TurnMeta {
                 timestamp: Some(parser::now_timestamp()),
                 tags: vec![("model".into(), self.model.clone())],
-                compact: false,
+                compact: parser::CompactState::None,
                 length_limit_reached: false,
                 content_filtered: false,
                 tokens: None,
@@ -521,14 +531,24 @@ impl App {
             // Context meter: `ctx: 18.4k/262k (7%)` when the profile sets a
             // `context_limit`, `ctx: 18.4k` otherwise; hidden until a token
             // count is known (seeded at load, updated on usage reports).
-            let ctx = self.context_used.map(|used| match self.context_limit {
-                Some(limit) if limit > 0 => format!(
-                    "ctx: {}/{} ({}%)",
-                    format_tokens(used),
-                    format_tokens(limit),
-                    used * 100 / limit
-                ),
-                _ => format!("ctx: {}", format_tokens(used)),
+            // While a `compact: pending` pair is staged, a note marks the
+            // warm phase (§5.4 of `docs/format.md`).
+            let staged = self.conv.has_staged_pending();
+            let ctx = self.context_used.map(|used| {
+                let base = match self.context_limit {
+                    Some(limit) if limit > 0 => format!(
+                        "ctx: {}/{} ({}%)",
+                        format_tokens(used),
+                        format_tokens(limit),
+                        used * 100 / limit
+                    ),
+                    _ => format!("ctx: {}", format_tokens(used)),
+                };
+                if staged {
+                    format!("{base} (compaction pending)")
+                } else {
+                    base
+                }
             });
             let mut parts = vec![name.to_string(), format!("model: {}", self.model)];
             if let Some(ctx) = ctx {
@@ -782,6 +802,18 @@ async fn event_loop(
                         }
                         app.status = "compacted".into();
                     }
+                    Some(StreamEvent::CompactActivated) => {
+                        // The outgoing turn now carries `compact: activate`
+                        // and the file was re-saved; re-read it so the
+                        // windowing (and the staged-pair note) reflect the
+                        // activation.
+                        if let Ok(raw) = std::fs::read_to_string(&app.path) {
+                            if let Ok(c) = parser::parse(&raw) {
+                                app.conv = c;
+                            }
+                        }
+                        app.status = "compaction activated".into();
+                    }
                     Some(StreamEvent::ResponseEnd {
                         tool_calls,
                         finish,
@@ -867,7 +899,7 @@ async fn submit(
         meta: parser::TurnMeta {
             timestamp: Some(ts),
             tags: vec![],
-            compact: false,
+            compact: parser::CompactState::None,
             length_limit_reached: false,
             content_filtered: false,
             tokens: None,
@@ -891,6 +923,7 @@ async fn submit(
         file: app.path.clone(),
         context_limit: Some(limit),
         auto_compact_percent: app.auto_compact_percent,
+        compact_activate_percent: app.compact_activate_percent,
         system_prompt: system_prompt.clone(),
         compact_prompt: app.compact_prompt.clone(),
         model: app.model.clone(),
@@ -930,6 +963,7 @@ async fn submit(
                         tools::LoopEvent::CompactionDone { tokens } => {
                             StreamEvent::CompactionDone { tokens: *tokens }
                         }
+                        tools::LoopEvent::CompactActivated => StreamEvent::CompactActivated,
                         _ => return true,
                     };
                     tx.send(ev).is_ok()
@@ -977,6 +1011,7 @@ async fn submit(
                     tools::LoopEvent::CompactionDone { tokens } => {
                         StreamEvent::CompactionDone { tokens: *tokens }
                     }
+                    tools::LoopEvent::CompactActivated => StreamEvent::CompactActivated,
                     tools::LoopEvent::ResponseEnd { tool_calls, finish } => {
                         StreamEvent::ResponseEnd {
                             tool_calls: tool_calls.clone(),
@@ -1022,7 +1057,8 @@ async fn compact(
     app: &mut App,
     tx: &mpsc::UnboundedSender<StreamEvent>,
 ) -> Result<tokio::task::JoinHandle<()>> {
-    let request = llm::compact_request_turn(app.compact_prompt.as_deref());
+    let request =
+        llm::compact_request_turn(parser::CompactState::Active, app.compact_prompt.as_deref());
     tools::append_turn(&app.path, &request)?;
     app.conv.turns.push(request);
 

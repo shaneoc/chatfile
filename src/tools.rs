@@ -24,7 +24,7 @@ use crate::context;
 use crate::llm::{
     AssistantTurn, Client, CompletedToolCall, FinishReason, Message, StreamDelta, TokenUsage,
     ToolCall, ToolFunction, build_api_messages, complete_tool_calls, set_system_prompt,
-    should_auto_compact,
+    should_activate_compact, should_auto_compact,
 };
 use crate::parser;
 use crate::sandbox;
@@ -212,20 +212,25 @@ impl ToolConfig {
 }
 
 /// Everything needed to run automatic compaction (§5.4 of `docs/format.md`):
-/// the conversation file the checkpoint turns are persisted into, the
+/// the conversation file the compaction turns are persisted into, the
 /// threshold settings from the active profile, and the request ingredients
 /// (system prompt, compaction prompt override, model name).
 #[derive(Debug, Clone)]
 pub struct AutoCompact {
-    /// The conversation file to persist the `compact: true` request turn and
-    /// the summary turn into.
+    /// The conversation file to persist the `compact: pending` request turn
+    /// and the summary turn into.
     pub file: PathBuf,
     /// The model's context window in tokens; `None` disables automatic
     /// compaction entirely.
     pub context_limit: Option<u64>,
-    /// Percentage (`1..=100`) of `context_limit` at which to compact;
-    /// `None` keeps the built-in default of 80.
+    /// Percentage (`1..=100`) of `context_limit` at which to stage the
+    /// compaction (stage 1, `compact: pending`); `None` keeps the built-in
+    /// default of 80.
     pub auto_compact_percent: Option<u8>,
+    /// Percentage (`1..=100`) of `context_limit` at which to activate a
+    /// staged compaction (stage 2, `compact: activate`); `None` keeps the
+    /// built-in default of 92.
+    pub compact_activate_percent: Option<u8>,
     /// The hierarchical system prompt overlaid on the compaction request
     /// (see [`crate::context::build_system_prompt`]).
     pub system_prompt: String,
@@ -1125,7 +1130,7 @@ pub fn tool_turn(name: &str, id: &str, output: &str) -> parser::Turn {
                 ("tool".to_string(), name.to_string()),
                 ("id".to_string(), id.to_string()),
             ],
-            compact: false,
+            compact: parser::CompactState::None,
             length_limit_reached: false,
             content_filtered: false,
             tokens: None,
@@ -1169,7 +1174,7 @@ pub fn assistant_turn(
         meta: parser::TurnMeta {
             timestamp: Some(parser::now_timestamp()),
             tags,
-            compact: false,
+            compact: parser::CompactState::None,
             length_limit_reached,
             content_filtered,
             tokens: tokens.filter(|&n| n > 0),
@@ -1255,29 +1260,39 @@ pub enum LoopEvent {
     /// §2.2/§5.4 of `docs/format.md`); its `total_tokens` feeds the context
     /// meter and the automatic-compaction check.
     Usage(TokenUsage),
-    /// Automatic compaction has started (§5.4): the `compact: true` request
-    /// turn is persisted and the model's handoff summary is streaming.
+    /// Automatic compaction stage 1 has started (§5.4): the
+    /// `compact: pending` request turn is persisted and the model's handoff
+    /// summary is streaming.
     CompactionStart,
-    /// Automatic compaction finished: both checkpoint turns are persisted
-    /// and the message list was rebuilt from the new window. `tokens` is
-    /// the summary response's total usage when reported (the new context
-    /// size), else `None`.
+    /// Automatic compaction stage 1 finished: the pending pair (request +
+    /// summary) is persisted. Requests stay in the warm phase until stage 2
+    /// activates the pair. `tokens` is the summary response's total usage
+    /// when reported (the new context size), else `None`.
     CompactionDone {
         /// The summary response's total token usage, when reported.
         tokens: Option<u64>,
     },
+    /// Automatic compaction stage 2 (§5.4): a staged `compact: pending`
+    /// pair is being activated — the outgoing turn (the trailing `**User**`
+    /// prompt for a pre-turn trigger, the last `**Tool**` result for a
+    /// mid-tool-loop trigger) was rewritten in place to carry
+    /// `compact: activate` and the file re-saved. The next request is
+    /// windowed at the pending pair.
+    CompactActivated,
 }
 
-/// Run one automatic compaction (§5.4 of `docs/format.md`): re-read
-/// `ac.file`, append a `**User** | compact: true` request turn, stream the
-/// model's handoff summary (no tool loop), and append it as an
+/// Run one automatic compaction, stage 1 (§5.4 of `docs/format.md`):
+/// re-read `ac.file`, append a `**User** | compact: pending` request turn,
+/// stream the model's handoff summary (no tool loop), and append it as an
 /// `**Assistant**` turn carrying its streamed usage as the `tokens:` count —
-/// persisting both checkpoint turns. Emits [`LoopEvent::CompactionStart`]
-/// before streaming and forwards the summary's deltas (reasoning, content,
-/// usage) through `on_event`; a summary with no text and no reasoning is not
-/// persisted (the file keeps its well-formed trailing request). Returns the
-/// conversation re-parsed from the file, ready for
-/// [`build_api_messages`] to window at the new checkpoint.
+/// persisting the whole staged pair. The pair is **not** a window boundary
+/// until stage 2 activates it with a `compact: activate` turn; in the
+/// meantime requests stay in the warm phase (full history, pair skipped).
+/// Emits [`LoopEvent::CompactionStart`] before streaming and forwards the
+/// summary's deltas (reasoning, content, usage) through `on_event`; a
+/// summary with no text and no reasoning is not persisted (the file keeps
+/// its well-formed trailing request). Returns the conversation re-parsed
+/// from the file, ready for [`build_api_messages`] to window.
 pub async fn run_auto_compact(
     client: &Client,
     ac: &AutoCompact,
@@ -1292,7 +1307,10 @@ pub async fn run_auto_compact(
     // The request turn is persisted before the model is called, so a failed
     // run leaves a well-formed file whose trailing unanswered request the
     // next run (or compact) simply answers.
-    let request = crate::llm::compact_request_turn(ac.compact_prompt.as_deref());
+    let request = crate::llm::compact_request_turn(
+        parser::CompactState::Pending,
+        ac.compact_prompt.as_deref(),
+    );
     append_turn(&ac.file, &request)?;
     conv.turns.push(request);
 
@@ -1331,19 +1349,84 @@ pub async fn run_auto_compact(
     Ok(conv)
 }
 
-/// Pre-turn automatic compaction (§5.4 of `docs/format.md`): when the
-/// persisted `tokens:` count of the most recent `**Assistant**` turn inside
-/// the window has reached the threshold, run [`run_auto_compact`] and return
-/// the re-parsed conversation; otherwise return `None`.
+/// Whether the conversation file currently carries a staged
+/// `compact: pending` pair — its last `compact` marker (any value) is a
+/// `compact: pending` turn (§5.4 of `docs/format.md`).
+fn file_has_staged_pending(file: &Path) -> Result<bool> {
+    let raw = std::fs::read_to_string(file)
+        .with_context(|| format!("failed to read {}", file.display()))?;
+    let conv =
+        parser::parse(&raw).with_context(|| format!("failed to parse {}", file.display()))?;
+    Ok(conv.has_staged_pending())
+}
+
+/// Automatic compaction stage 2 (§5.4 of `docs/format.md`): rewrite the
+/// last turn of `ac.file` in place to carry `compact: activate` and
+/// re-save the file. The last turn must be an unmarked turn of
+/// `expected_role` — the trailing plain `**User**` prompt for a pre-turn
+/// trigger, the last `**Tool**` result for a mid-tool-loop trigger — so the
+/// activation rides on a message that was already going to be sent; no new
+/// turn is appended. Emits [`LoopEvent::CompactActivated`] and returns the
+/// re-parsed conversation, ready for [`build_api_messages`] to window at
+/// the pending pair the activation resolves to.
+fn mark_last_turn_activate(
+    ac: &AutoCompact,
+    expected_role: parser::Role,
+    on_event: &mut impl FnMut(&LoopEvent) -> bool,
+) -> Result<parser::Conversation> {
+    let raw = std::fs::read_to_string(&ac.file)
+        .with_context(|| format!("failed to read {}", ac.file.display()))?;
+    let mut conv =
+        parser::parse(&raw).with_context(|| format!("failed to parse {}", ac.file.display()))?;
+    let Some(last) = conv.turns.last_mut() else {
+        bail!(
+            "internal error: cannot activate compaction in empty file {}",
+            ac.file.display()
+        );
+    };
+    if last.role != expected_role || last.meta.compact != parser::CompactState::None {
+        bail!(
+            "internal error: the last turn of {} is not an unmarked **{}** turn; cannot activate compaction",
+            ac.file.display(),
+            expected_role.title()
+        );
+    }
+    last.meta.compact = parser::CompactState::Activate;
+    std::fs::write(&ac.file, parser::to_markdown(&conv))
+        .with_context(|| format!("failed to write {}", ac.file.display()))?;
+    let _ = on_event(&LoopEvent::CompactActivated);
+    Ok(conv)
+}
+
+/// Pre-turn automatic compaction (§5.4 of `docs/format.md`), two-stage:
 ///
-/// When `conv` ends with an unanswered, non-`compact` `**User**` turn — the
-/// prompt the caller is about to answer — it would land *before* the new
-/// checkpoint and be dropped from the windowed request, so after compaction
-/// it is moved to after the summary (the file is rewritten with the turn at
-/// the end). The next request then asks the model to answer the prompt with
-/// the handoff summary as context. Compaction runs *before* the move, so an
-/// aborted run leaves the prompt in the file (ahead of the unanswered
-/// `compact: true` request) instead of losing it.
+/// - *Stage 1 (stage)* — when the persisted `tokens:` count of the most
+///   recent `**Assistant**` turn inside the window has reached
+///   `auto_compact_percent` and no pending pair is staged yet: run
+///   [`run_auto_compact`] (append the `compact: pending` request, stream
+///   the summary) and return the re-parsed conversation.
+/// - *Stage 2 (activate)* — when a pending pair is staged, the estimate has
+///   reached `compact_activate_percent`, and `conv` ends with a plain
+///   `**User**` prompt (the prompt the caller is about to answer): rewrite
+///   that turn in place to carry `compact: activate`
+///   ([`mark_last_turn_activate`]), so the next request is windowed at the
+///   pending pair.
+///
+/// Returns `None` when no stage fires. If the estimate has reached the
+/// activation threshold but `conv` does not end with a plain `**User**`
+/// turn (e.g. an interrupted stage 1 left an unanswered `compact: pending`
+/// request at the end), the pre-turn trigger does nothing — the next
+/// request answers the file as-is, and the mid-tool-loop trigger can still
+/// activate on a tool result.
+///
+/// When stage 1 runs and `conv` ends with an unanswered, non-`compact`
+/// `**User**` turn — the prompt the caller is about to answer — it would
+/// land *behind* the new pending request, so after staging it is moved to
+/// after the summary (the file is rewritten with the turn at the end). The
+/// next request then asks the model to answer the prompt with the handoff
+/// summary as context. Staging runs *before* the move, so an aborted run
+/// leaves the prompt in the file (ahead of the unanswered `compact:
+/// pending` request) instead of losing it.
 pub async fn pre_turn_auto_compact(
     client: &Client,
     ac: &AutoCompact,
@@ -1354,23 +1437,38 @@ pub async fn pre_turn_auto_compact(
     let Some(used) = conv.last_assistant_tokens_in_window() else {
         return Ok(None);
     };
+    if conv.has_staged_pending() {
+        let trailing_plain_prompt = conv.turns.last().is_some_and(|t| {
+            t.role == parser::Role::User && t.meta.compact == parser::CompactState::None
+        });
+        if should_activate_compact(used, ac.context_limit, ac.compact_activate_percent)
+            && trailing_plain_prompt
+        {
+            return Ok(Some(mark_last_turn_activate(
+                ac,
+                parser::Role::User,
+                &mut on_event,
+            )?));
+        }
+        return Ok(None);
+    }
     if !should_auto_compact(used, ac.context_limit, ac.auto_compact_percent) {
         return Ok(None);
     }
     let pending = conv
         .turns
         .last()
-        .filter(|t| t.role == parser::Role::User && !t.meta.compact)
+        .filter(|t| t.role == parser::Role::User && t.meta.compact == parser::CompactState::None)
         .cloned();
     // The compaction only appends turns, so the pending prompt — the last
     // turn of `conv` — keeps its original index, immediately before the new
-    // checkpoint.
+    // pending request.
     let pending_pos = pending.as_ref().map(|_| conv.turns.len() - 1);
     let mut conv = run_auto_compact(client, ac, config, &mut on_event).await?;
     if let (Some(turn), Some(pos)) = (pending, pending_pos) {
         if conv.turns[pos] != turn {
             bail!(
-                "internal error: pending user turn not found before the new checkpoint in {}",
+                "internal error: pending user turn not found before the new pending request in {}",
                 ac.file.display()
             );
         }
@@ -1400,14 +1498,18 @@ pub async fn pre_turn_auto_compact(
 /// `length_limit_reached` flag, and [`crate::llm::complete_tool_calls`]
 /// answers them synthetically on the next request.
 ///
-/// When `auto_compact` is `Some` and the response that just issued tool
-/// calls reported usage past the threshold (`should_auto_compact`), the loop
-/// runs an automatic compaction ([`run_auto_compact`], §5.4) before the next
-/// request and rebuilds `messages` from the new checkpoint window via
-/// [`build_api_messages`], [`set_system_prompt`], and
-/// [`complete_tool_calls`]. The caller must persist each `ResponseEnd` /
-/// `ToolResult` into `auto_compact.file` as it arrives, since the
-/// compaction re-reads the file from disk.
+/// When `auto_compact` is `Some`, the loop checks the two-stage automatic
+/// compaction (§5.4) after each tool-call response: when no pending pair is
+/// staged yet and the response's usage passed `auto_compact_percent`, it
+/// stages one ([`run_auto_compact`], a `compact: pending` pair); when a
+/// pending pair is staged and the usage passed
+/// `compact_activate_percent`, it activates it — the last `**Tool**` result
+/// is rewritten in place to carry `compact: activate`
+/// ([`mark_last_turn_activate`]). Whenever a stage fires, `messages` is
+/// rebuilt from the file via [`build_api_messages`], [`set_system_prompt`],
+/// and [`complete_tool_calls`] before the next request. The caller must
+/// persist each `ResponseEnd` / `ToolResult` into `auto_compact.file` as it
+/// arrives, since both stages re-read the file from disk.
 pub async fn run_turn(
     client: &Client,
     mut messages: Vec<Message>,
@@ -1510,19 +1612,33 @@ pub async fn run_turn(
         }
 
         // Mid-loop automatic compaction (§5.4): when the response that just
-        // issued these tool calls reported usage past the threshold, compact
-        // before the next request. The caller has persisted the assistant
-        // turn (on `ResponseEnd`) and every tool result (on `ToolResult`),
-        // so the compaction — which re-reads the file — sees the complete
-        // history; the rebuilt message list then replaces the one built
-        // before the turn.
+        // issued these tool calls reported usage past the applicable
+        // threshold, act before the next request. The caller has persisted
+        // the assistant turn (on `ResponseEnd`) and every tool result (on
+        // `ToolResult`), so both stages — which re-read the file — see the
+        // complete history; when a stage fires, the rebuilt message list
+        // replaces the one built before the turn.
         if let Some(ac) = auto_compact {
             if let Some(usage) = turn.usage {
-                if should_auto_compact(
-                    usage.total_tokens,
-                    ac.context_limit,
-                    ac.auto_compact_percent,
-                ) {
+                let staged = file_has_staged_pending(&ac.file)?;
+                let fire_stage2 = staged
+                    && should_activate_compact(
+                        usage.total_tokens,
+                        ac.context_limit,
+                        ac.compact_activate_percent,
+                    );
+                let fire_stage1 = !staged
+                    && should_auto_compact(
+                        usage.total_tokens,
+                        ac.context_limit,
+                        ac.auto_compact_percent,
+                    );
+                if fire_stage2 {
+                    let conv = mark_last_turn_activate(ac, parser::Role::Tool, &mut on_event)?;
+                    messages = build_api_messages(&conv, config.reasoning_history);
+                    set_system_prompt(&mut messages, &ac.system_prompt);
+                    complete_tool_calls(&mut messages);
+                } else if fire_stage1 {
                     let conv = run_auto_compact(client, ac, config, &mut on_event).await?;
                     messages = build_api_messages(&conv, config.reasoning_history);
                     set_system_prompt(&mut messages, &ac.system_prompt);
