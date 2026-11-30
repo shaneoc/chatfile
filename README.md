@@ -105,8 +105,8 @@ tool turns, and the full error catalog — lives in
 ## Configuration
 
 The effective configuration is the merge of up to four layers, lowest
-priority first (a later layer overrides an earlier one at the field and
-profile level):
+priority first — a later layer overrides an earlier one field by field, every
+key is optional, and missing files are skipped:
 
 1. **System** — `<dir>/chatfile/config.toml` for each directory in
    `$XDG_CONFIG_DIRS` (colon-separated; per the XDG spec the *first* entry
@@ -120,9 +120,9 @@ profile level):
    first one. A `.chatfile` directory with a `config.toml` designates the
    project root: it bounds the hierarchical `AGENTS.md` walk and the
    `scope: vault` working directory (alongside a `.git` entry).
-4. **Frontmatter** — the top-level YAML frontmatter of the `.chat.md` file
-   overrides the resolved profile's settings for the session (`model`,
-   `endpoint`, `max_output_tokens`).
+4. **Frontmatter** — the `.chat.md` file's own settings override the active
+   profile for the session (`model`, `endpoint`, `max_output_tokens`, plus
+   the per-conversation `tools`/`scope`/`network`/`allow_shell` switches).
 
 Each file may name any subset of the keys; unnamed keys keep the value from
 the layer below, and missing files are skipped. A file that exists but is not
@@ -139,8 +139,8 @@ api_key_env = "MY_KEY"           # name of the env var holding the key (never th
 scope = "vault"                  # default tool scope: "folder" (default) or "vault"
 tools = ["read_file", "bash"]    # optional allow-list of built-in tools
 context_limit = 262144           # model context window in tokens; enables the TUI's ctx meter
-auto_compact_percent = 80        # stage automatic compaction at this % of context_limit (1..=100)
-compact_activate_percent = 92    # activate the staged compaction at this % (must exceed auto_compact_percent)
+auto_compact_percent = 80        # stage automatic compaction at this % of context_limit (default 80)
+compact_activate_percent = 92    # activate the staged compaction at this % (default 92; must exceed the above)
 
 [profiles.cloud]
 endpoint = "https://api.example.com/v1/chat/completions"
@@ -163,6 +163,10 @@ mouse = true                     # capture mouse events (scroll wheel scrolls th
 compact = """Summarize in three bullets.
 Keep it short."""
 ```
+
+The complete specification — every `config.toml` key with its type, default,
+and validation rule, the resolution chains, the frontmatter overrides, and
+the full error catalog — lives in [docs/config.md](docs/config.md).
 
 ### LLM resolution precedence
 

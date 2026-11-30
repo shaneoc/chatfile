@@ -36,6 +36,20 @@ A Rust CLI for managing LLM conversations stored as plain Markdown files.
 - Keep `docs/format.md` in sync with the implementation: every format change
   must update the spec and the unit tests in `src/parser/tests.rs` together.
 
+## Configuration Spec
+- `docs/config.md` is the authoritative specification of the configuration:
+  the four config layers in exact override order, every `config.toml` key
+  with its type, default value, and validation rule, the LLM/output-token
+  resolution chains, the per-file frontmatter config overrides, and the
+  complete error catalog.
+- Before modifying configuration loading, schema, precedence, defaults,
+  validation, or frontmatter config overrides (`src/config.rs`, the
+  frontmatter schema in `src/parser.rs`, the resolution code in
+  `src/llm.rs` and `src/tools.rs`), read `docs/config.md` first.
+- Keep `docs/config.md` in sync with the implementation: any change to the
+  configuration schema, precedence, defaults, validation, or frontmatter
+  config overrides must update `docs/config.md` in the same commit.
+
 ## Source Layout
 - `src/lib.rs` — crate root; exposes the public modules so docs.rs renders
   complete documentation.
@@ -49,6 +63,7 @@ A Rust CLI for managing LLM conversations stored as plain Markdown files.
   Named endpoint/model profiles, sandbox policy, TUI settings, prompt
   overrides; `resolve_llm` implements the precedence chain frontmatter >
   active profile (as merged from the config layers) > built-in defaults.
+  Spec: `docs/config.md`.
 - `src/parser.rs` — parse/serialize `.chat.md` files: frontmatter, turn
   boundaries, persisted tool turns, reasoning tags; `to_messages` folds the
   file into OpenAI wire-format messages.
