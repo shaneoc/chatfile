@@ -1,26 +1,41 @@
-//! XDG-compliant TOML configuration for chatfile.
+//! Layered TOML configuration for chatfile.
 //!
-//! Config files are looked up per the FreeDesktop XDG Base Directory
-//! Specification, in increasing priority order (lowest first):
+//! The effective configuration is the merge of up to four layers, lowest
+//! priority first — a later layer overrides an earlier one at the field and
+//! profile level, and every field of every table is optional, so a partial
+//! layer only overrides the keys it names:
 //!
-//! 1. `<dir>/chatfile/config.toml` for each directory in `$XDG_CONFIG_DIRS`
-//!    (colon-separated; the spec's *first* entry has the *highest* priority,
-//!    so they are merged in reverse). When `$XDG_CONFIG_DIRS` is unset or
-//!    empty, `/etc/xdg` is used.
-//! 2. `$XDG_CONFIG_HOME/chatfile/config.toml`, falling back to
+//! 1. **System:** `<dir>/chatfile/config.toml` for each directory in
+//!    `$XDG_CONFIG_DIRS` (colon-separated; the XDG spec's *first* entry has
+//!    the *highest* priority, so they are merged in reverse). When
+//!    `$XDG_CONFIG_DIRS` is unset or empty, `/etc/xdg` is used.
+//! 2. **User:** `$XDG_CONFIG_HOME/chatfile/config.toml`, falling back to
 //!    `$HOME/.config/chatfile/config.toml` when `$XDG_CONFIG_HOME` is unset
 //!    or empty (skipped entirely when neither is set).
+//! 3. **Project:** the `.chatfile/config.toml` of the nearest ancestor
+//!    directory of the conversation file's directory (or of the current
+//!    working directory when no file is known yet), walking upward and
+//!    taking the first one found. The `.chatfile` directory replaces the
+//!    old `.chatfile` marker file: it carries the project config and
+//!    designates the project root (alongside a `.git` entry) — the boundary
+//!    of the hierarchical `AGENTS.md` walk and of the `scope: vault`
+//!    working directory.
+//! 4. **Frontmatter:** the top-level YAML frontmatter of the `.chat.md`
+//!    file overrides the resolved profile's settings for the session
+//!    (`model`, `endpoint`, `max_output_tokens`; see [`resolve_llm`] and
+//!    [`resolve_max_output_tokens`]).
 //!
-//! Every field of every table is optional: a file may name any subset of
-//! the keys, and unnamed keys keep the value from the layer below (missing
-//! files are skipped, built-in defaults fill in at the bottom). A file that
-//! exists but is not valid TOML is a hard error with a descriptive message.
+//! Missing layers are skipped; built-in defaults fill in at the bottom. A
+//! file that exists but is not valid TOML is a hard error with a
+//! descriptive message.
 //!
-//! Resolution precedence for LLM settings: `.chat.md` frontmatter >
-//! `CHATFILE_*` environment variables > the active profile (the
-//! `default_profile` entry of `[profiles]`) > standard `OPENAI_*` variables
-//! > built-in defaults. The per-response output-token limit resolves as CLI
-//! > flag > frontmatter > active profile (no environment-variable layer).
+//! Resolution precedence for LLM settings: `.chat.md` frontmatter > the
+//! active profile (the `default_profile` entry of `[profiles]`, as merged
+//! from the layers above) > built-in defaults. The per-response
+//! output-token limit resolves as CLI flag > frontmatter > active profile.
+//! No `CHATFILE_*` or `OPENAI_*` environment variables are read; the only
+//! environment access is the active profile's `api_key_env` variable (the
+//! key's value, read at request time so keys never live in config files).
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -32,6 +47,11 @@ use serde::{Deserialize, Serialize};
 /// The app's configuration directory name inside each XDG config root.
 pub const CONFIG_DIR: &str = "chatfile";
 
+/// The project-tier directory name: a `.chatfile` directory in a project
+/// root, whose `config.toml` is the project-tier config file (it replaces
+/// the old `.chatfile` marker file).
+pub const PROJECT_DIR: &str = ".chatfile";
+
 /// The app's configuration file name.
 pub const CONFIG_FILE: &str = "config.toml";
 
@@ -41,39 +61,31 @@ pub const DEFAULT_XDG_CONFIG_DIRS: &str = "/etc/xdg";
 /// Default model name (used when nothing else supplies one).
 pub const DEFAULT_MODEL: &str = "local-model";
 
-/// Endpoint override (frontmatter wins over this).
-pub const ENV_ENDPOINT: &str = "CHATFILE_ENDPOINT";
-/// Model override (frontmatter wins over this).
-pub const ENV_MODEL: &str = "CHATFILE_MODEL";
-/// API key override.
-pub const ENV_API_KEY: &str = "CHATFILE_API_KEY";
-/// Standard OpenAI-compatible endpoint variable, honored as a fallback when
-/// the `CHATFILE_*` equivalents are unset.
-pub const ENV_OPENAI_BASE: &str = "OPENAI_API_BASE";
-/// Standard OpenAI-compatible API key variable, honored as a fallback when
-/// the `CHATFILE_*` equivalents are unset.
-pub const ENV_OPENAI_KEY: &str = "OPENAI_API_KEY";
-
 // ---------------------------------------------------------------------------
 // XDG path lookup
 // ---------------------------------------------------------------------------
 
 /// The candidate `config.toml` paths in *increasing* priority order (lowest
-/// first): the `$XDG_CONFIG_DIRS` entries in reverse, then the user config.
-pub fn config_paths() -> Vec<PathBuf> {
-    let home = std::env::var_os("HOME");
+/// first): the `$XDG_CONFIG_DIRS` entries in reverse, the user config, and —
+/// when one exists — the `.chatfile/config.toml` of the nearest ancestor of
+/// `start_dir` (the project tier; `start_dir` is a directory the walk
+/// begins at, inclusive).
+pub fn config_paths(start_dir: &Path) -> Vec<PathBuf> {
     let xdg_config_home = std::env::var_os("XDG_CONFIG_HOME");
     let xdg_config_dirs = std::env::var_os("XDG_CONFIG_DIRS");
+    let home = std::env::var_os("HOME");
     config_paths_from(
+        start_dir,
         xdg_config_home.as_deref(),
         xdg_config_dirs.as_deref(),
         home.as_deref(),
     )
 }
 
-/// Pure form of [`config_paths`] with the environment injected, so tests can
-/// exercise the XDG rules without mutating process state.
+/// Same as [`config_paths`] with the environment injected, so tests can
+/// exercise the XDG and project-tier rules without mutating process state.
 fn config_paths_from(
+    start_dir: &Path,
     xdg_config_home: Option<&std::ffi::OsStr>,
     xdg_config_dirs: Option<&std::ffi::OsStr>,
     home: Option<&std::ffi::OsStr>,
@@ -96,8 +108,8 @@ fn config_paths_from(
         paths.push(dir.join(CONFIG_DIR).join(CONFIG_FILE));
     }
 
-    // User config, highest priority. Unset or empty XDG_CONFIG_HOME falls
-    // back to $HOME/.config; with neither set there is no user layer.
+    // User config. Unset or empty XDG_CONFIG_HOME falls back to
+    // $HOME/.config; with neither set there is no user layer.
     let user_dir = xdg_config_home
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
@@ -105,7 +117,47 @@ fn config_paths_from(
     if let Some(dir) = user_dir {
         paths.push(dir.join(CONFIG_DIR).join(CONFIG_FILE));
     }
+
+    // Project tier, highest priority: the first `.chatfile/config.toml`
+    // walking up from `start_dir` (inclusive).
+    if let Some(path) = find_project_config(start_dir) {
+        paths.push(path);
+    }
     paths
+}
+
+/// The `.chatfile/config.toml` of the nearest ancestor of `start_dir`
+/// (inclusive), walking upward; `None` when no ancestor carries one. A
+/// relative `start_dir` is resolved against the current working directory
+/// first, so the walk always runs to the filesystem root.
+pub fn find_project_config(start_dir: &Path) -> Option<PathBuf> {
+    let start = if start_dir.is_absolute() {
+        start_dir.to_path_buf()
+    } else {
+        match std::env::current_dir() {
+            Ok(cwd) => cwd.join(start_dir),
+            Err(_) => return None,
+        }
+    };
+    let mut dir: Option<&Path> = Some(start.as_path());
+    while let Some(d) = dir {
+        let candidate = d.join(PROJECT_DIR).join(CONFIG_FILE);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        dir = d.parent();
+    }
+    None
+}
+
+/// The directory the project-tier walk begins at for a conversation file:
+/// the file's parent, or the current working directory when the path
+/// carries no directory component.
+fn project_start_dir(file: &Path) -> PathBuf {
+    file.parent()
+        .map(Path::to_path_buf)
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| PathBuf::from("."))
 }
 
 // ---------------------------------------------------------------------------
@@ -145,11 +197,18 @@ impl<'de> Deserialize<'de> for AppConfig {
 }
 
 impl AppConfig {
-    /// Load the effective configuration from the standard XDG locations
-    /// (see [`config_paths`]). Missing files are skipped; an existing file
-    /// with invalid TOML is an error.
+    /// Load the effective configuration with the current working directory
+    /// as the project-tier start (see [`config_paths`]). Missing layers are
+    /// skipped; an existing file with invalid TOML is an error.
     pub fn load() -> Result<Self> {
-        Self::load_from(&config_paths())
+        Self::load_from(&config_paths(Path::new(".")))
+    }
+
+    /// Like [`Self::load`] but for a conversation file: the project tier is
+    /// the nearest `.chatfile/config.toml` of the file's directory (the
+    /// current working directory when the path carries none).
+    pub fn load_for_file(file: &Path) -> Result<Self> {
+        Self::load_from(&config_paths(&project_start_dir(file)))
     }
 
     /// Like [`Self::load`] but from an explicit list of config files in
@@ -180,8 +239,8 @@ impl AppConfig {
     }
 
     /// Resolve the endpoint, model, and API key for a conversation using the
-    /// real process environment (see [`resolve_llm`] for the precedence
-    /// rules).
+    /// real process environment for the profile's `api_key_env` variable
+    /// (see [`resolve_llm`] for the precedence rules).
     pub fn resolve_llm(
         &self,
         fm_endpoint: Option<&str>,
@@ -414,18 +473,21 @@ pub struct PromptsConfig {
 // LLM resolution
 // ---------------------------------------------------------------------------
 
-/// Resolve the endpoint, model, and API key for a conversation from layered
-/// sources. Precedence, highest first:
+/// Resolve the endpoint, model, and API key for a conversation from the
+/// layered configuration. Precedence, highest first:
 ///
 /// 1. `.chat.md` frontmatter (`fm_endpoint`, `fm_model`),
-/// 2. `CHATFILE_ENDPOINT` / `CHATFILE_MODEL` environment variables,
-/// 3. the active profile's `endpoint` / `model` (and `api_key_env` for the
-///    key),
-/// 4. standard `OPENAI_API_BASE` / `OPENAI_API_KEY` variables,
-/// 5. built-in defaults (`http://localhost:9000/v1/chat/completions`,
+/// 2. the active profile's `endpoint` / `model` (the profile as merged from
+///    the system, user, and project config layers), and `api_key_env` for
+///    the key,
+/// 3. built-in defaults (`http://localhost:9000/v1/chat/completions`,
 ///    `local-model`).
 ///
-/// `env` is the environment lookup (injected so tests stay hermetic).
+/// The API key is read from the environment variable named by the active
+/// profile's `api_key_env` (keys never live in config files); it is `None`
+/// when no profile is active, the profile names no variable, or the
+/// variable is unset or empty. `env` is that environment lookup (injected
+/// so tests stay hermetic).
 pub fn resolve_llm(
     config: &AppConfig,
     fm_endpoint: Option<&str>,
@@ -435,22 +497,16 @@ pub fn resolve_llm(
     let profile = config.active_profile();
     let endpoint = fm_endpoint
         .map(str::to_string)
-        .or_else(|| env(ENV_ENDPOINT))
         .or_else(|| profile.and_then(|p| p.endpoint.clone()))
-        .or_else(|| env(ENV_OPENAI_BASE))
         .unwrap_or_else(|| crate::llm::DEFAULT_ENDPOINT.to_string());
     let model = fm_model
         .map(str::to_string)
-        .or_else(|| env(ENV_MODEL))
         .or_else(|| profile.and_then(|p| p.model.clone()))
         .unwrap_or_else(|| DEFAULT_MODEL.to_string());
-    let api_key = env(ENV_API_KEY)
-        .or_else(|| {
-            profile
-                .and_then(|p| p.api_key_env.as_deref())
-                .and_then(&env)
-        })
-        .or_else(|| env(ENV_OPENAI_KEY));
+    let api_key = profile
+        .and_then(|p| p.api_key_env.as_deref())
+        .and_then(env)
+        .filter(|s| !s.is_empty());
     (endpoint, model, api_key)
 }
 

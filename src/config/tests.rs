@@ -7,18 +7,28 @@ fn opt(s: &str) -> Option<&OsStr> {
 }
 
 // ---------------------------------------------------------------------------
-// XDG path resolution
+// Layered path resolution (system XDG < user XDG < project tier)
 // ---------------------------------------------------------------------------
+
+/// A fresh temp dir to use as the project-tier start so no `.chatfile`
+/// config exists in its ancestry (the walk is bounded at the filesystem
+/// root, which carries none on the test host).
+fn plain_start_dir() -> TempDir {
+    TempDir::new().unwrap()
+}
 
 #[test]
 fn config_paths_custom_xdg_config_home_and_dirs() {
+    let start = plain_start_dir();
     let paths = config_paths_from(
+        start.path(),
         opt("/home/u/.cfg"),
         opt("/etc/xdg:/usr/share/xdg"),
         opt("/home/u"),
     );
     // System dirs in reverse (spec's first entry = highest priority), then
-    // the user config.
+    // the user config; no project tier (no `.chatfile/config.toml` above
+    // `start`).
     assert_eq!(
         paths,
         vec![
@@ -31,7 +41,8 @@ fn config_paths_custom_xdg_config_home_and_dirs() {
 
 #[test]
 fn config_paths_xdg_config_dirs_priority_order() {
-    let paths = config_paths_from(opt("/u"), opt("a:b:c"), opt("/h"));
+    let start = plain_start_dir();
+    let paths = config_paths_from(start.path(), opt("/u"), opt("a:b:c"), opt("/h"));
     // Lowest first: c, b, a; the user layer is highest.
     assert_eq!(
         paths,
@@ -46,9 +57,10 @@ fn config_paths_xdg_config_dirs_priority_order() {
 
 #[test]
 fn config_paths_fallbacks() {
+    let start = plain_start_dir();
     // Unset XDG_CONFIG_HOME falls back to $HOME/.config; unset
     // XDG_CONFIG_DIRS falls back to /etc/xdg.
-    let paths = config_paths_from(None, None, opt("/home/u"));
+    let paths = config_paths_from(start.path(), None, None, opt("/home/u"));
     assert_eq!(
         paths,
         vec![
@@ -58,7 +70,7 @@ fn config_paths_fallbacks() {
     );
 
     // Empty variables behave like unset.
-    let paths = config_paths_from(opt(""), opt(""), opt("/home/u"));
+    let paths = config_paths_from(start.path(), opt(""), opt(""), opt("/home/u"));
     assert_eq!(
         paths,
         vec![
@@ -68,8 +80,147 @@ fn config_paths_fallbacks() {
     );
 
     // No HOME and no XDG_CONFIG_HOME: no user layer at all.
-    let paths = config_paths_from(None, None, None);
+    let paths = config_paths_from(start.path(), None, None, None);
     assert_eq!(paths, vec![PathBuf::from("/etc/xdg/chatfile/config.toml")]);
+}
+
+// ---------------------------------------------------------------------------
+// Project-tier discovery (`.chatfile/config.toml` ancestor walk)
+// ---------------------------------------------------------------------------
+
+/// Write `toml` to `dir/.chatfile/config.toml`.
+fn write_project_config(dir: &Path, toml: &str) {
+    let proj = dir.join(PROJECT_DIR);
+    std::fs::create_dir_all(&proj).unwrap();
+    std::fs::write(proj.join(CONFIG_FILE), toml).unwrap();
+}
+
+#[test]
+fn find_project_config_returns_nearest_ancestor() {
+    let root = TempDir::new().unwrap();
+    let root_cfg = root.path().join(PROJECT_DIR).join(CONFIG_FILE);
+    std::fs::create_dir_all(root.path().join(PROJECT_DIR)).unwrap();
+    std::fs::write(&root_cfg, "# root project config\n").unwrap();
+    let sub = root.path().join("sub");
+    write_project_config(&sub, "# sub project config\n");
+    let deep = sub.join("deep");
+    std::fs::create_dir_all(&deep).unwrap();
+
+    // The nearest ancestor wins, no matter how deep the start dir is.
+    assert_eq!(
+        find_project_config(&deep).as_deref(),
+        Some(sub.join(PROJECT_DIR).join(CONFIG_FILE).as_path())
+    );
+    // The walk is inclusive of the start dir itself.
+    assert_eq!(
+        find_project_config(&sub).as_deref(),
+        Some(sub.join(PROJECT_DIR).join(CONFIG_FILE).as_path())
+    );
+    assert_eq!(
+        find_project_config(root.path()).as_deref(),
+        Some(root_cfg.as_path())
+    );
+}
+
+#[test]
+fn find_project_config_none_without_config_file() {
+    let root = TempDir::new().unwrap();
+    // A bare `.chatfile` directory (or a marker file) is not a project
+    // config: the walk must keep going.
+    std::fs::create_dir_all(root.path().join(PROJECT_DIR)).unwrap();
+    assert_eq!(find_project_config(root.path()), None);
+
+    let sub = root.path().join("sub");
+    write_project_config(&sub, "default_profile = \"p\"\n");
+    // Start below a `.chatfile` dir that carries no config.toml: the
+    // nearest *config* further up is found.
+    assert_eq!(
+        find_project_config(&sub).as_deref(),
+        Some(sub.join(PROJECT_DIR).join(CONFIG_FILE).as_path())
+    );
+}
+
+#[test]
+fn config_paths_project_tier_is_highest_and_nearest() {
+    let root = TempDir::new().unwrap();
+    write_project_config(root.path(), "default_profile = \"root\"\n");
+    let sub = root.path().join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    write_project_config(&sub, "default_profile = \"sub\"\n");
+
+    // From a dir under `sub`, the nearest (highest-priority) project tier
+    // is `sub/.chatfile/config.toml`, listed after the system and user
+    // layers.
+    let deep = sub.join("deep");
+    std::fs::create_dir_all(&deep).unwrap();
+    let paths = config_paths_from(deep.as_path(), opt("/u"), opt("s1:s2"), opt("/h"));
+    assert_eq!(
+        paths,
+        vec![
+            PathBuf::from("s2/chatfile/config.toml"),
+            PathBuf::from("s1/chatfile/config.toml"),
+            PathBuf::from("/u/chatfile/config.toml"),
+            sub.join(PROJECT_DIR).join(CONFIG_FILE),
+        ]
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Four-tier precedence: system XDG < user XDG < project < frontmatter
+// ---------------------------------------------------------------------------
+
+/// A four-tier fixture: two system dirs (XDG_CONFIG_DIRS), one user dir,
+/// one project root (`.chatfile/config.toml`) with a conversation file.
+fn four_tier_fixture() -> (
+    TempDir,
+    PathBuf, // system dir 1 (higher priority within the system tier)
+    PathBuf, // system dir 2
+    PathBuf, // user dir
+    PathBuf, // project root
+    PathBuf, // conversation file (under the project root)
+) {
+    let base = TempDir::new().unwrap();
+    let sys1 = base.path().join("sys1");
+    let sys2 = base.path().join("sys2");
+    let user = base.path().join("user");
+    let proj = base.path().join("proj");
+    for d in [&sys1, &sys2, &user, &proj] {
+        std::fs::create_dir_all(d.join(CONFIG_DIR)).unwrap();
+    }
+    let file = proj.join("notes").join("convo.chat.md");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    (base, sys1, sys2, user, proj, file)
+}
+
+/// `Option<&OsStr>` from a `Path`.
+fn opt_path(p: &Path) -> Option<&OsStr> {
+    Some(p.as_os_str())
+}
+
+#[test]
+fn four_tier_config_paths_order() {
+    let (base, sys1, sys2, user, proj, file) = four_tier_fixture();
+    write_project_config(&proj, "default_profile = \"proj\"\n");
+
+    // XDG_CONFIG_DIRS is colon-separated; the first entry has the highest
+    // system-tier priority.
+    let xdg_dirs = format!("{}:{}", sys1.display(), sys2.display());
+    let paths = config_paths_from(
+        file.parent().unwrap(),
+        opt_path(&user),
+        opt(&xdg_dirs),
+        opt_path(base.path()),
+    );
+    // Lowest priority first: system dir 2, system dir 1, user, project.
+    assert_eq!(
+        paths,
+        vec![
+            sys2.join(CONFIG_DIR).join(CONFIG_FILE),
+            sys1.join(CONFIG_DIR).join(CONFIG_FILE),
+            user.join(CONFIG_DIR).join(CONFIG_FILE),
+            proj.join(PROJECT_DIR).join(CONFIG_FILE),
+        ]
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -552,7 +703,8 @@ fn profiled_config() -> AppConfig {
     }
 }
 
-/// A fixed environment for the precedence tests.
+/// A fixed environment for the resolution tests (only `api_key_env` values
+/// are consulted; no config comes from the environment anymore).
 fn env_map<'a>(vars: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
     move |name| {
         vars.iter()
@@ -562,73 +714,145 @@ fn env_map<'a>(vars: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String
 }
 
 #[test]
-fn resolve_llm_frontmatter_wins_over_everything() {
+fn four_tier_load_merges_system_user_project() {
+    let (base, sys1, sys2, user, proj, file) = four_tier_fixture();
+    // System dir 2 (lowest priority): the base endpoint.
+    std::fs::write(
+        sys2.join(CONFIG_DIR).join(CONFIG_FILE),
+        "[profiles.p]\nendpoint = \"http://sys2\"\nmodel = \"sys2-model\"\n",
+    )
+    .unwrap();
+    // System dir 1: overrides only the model.
+    std::fs::write(
+        sys1.join(CONFIG_DIR).join(CONFIG_FILE),
+        "[profiles.p]\nmodel = \"sys1-model\"\n",
+    )
+    .unwrap();
+    // User layer: activates the profile, overrides the endpoint.
+    std::fs::write(
+        user.join(CONFIG_DIR).join(CONFIG_FILE),
+        "default_profile = \"p\"\n[profiles.p]\nendpoint = \"http://user\"\n",
+    )
+    .unwrap();
+    // Project layer (nearest ancestor of the file): overrides the model.
+    write_project_config(&proj, "[profiles.p]\nmodel = \"proj-model\"\n");
+
+    let xdg_dirs = format!("{}:{}", sys1.display(), sys2.display());
+    let paths = config_paths_from(
+        file.parent().unwrap(),
+        opt_path(&user),
+        opt(&xdg_dirs),
+        opt_path(base.path()),
+    );
+    let config = AppConfig::load_from(&paths).unwrap();
+    // Key by key, later layers win where they name a key:
+    // - endpoint: project (unset) < user (set) — user wins over sys2.
+    // - model: project wins over both system layers.
+    let p = &config.profiles["p"];
+    assert_eq!(p.endpoint.as_deref(), Some("http://user"));
+    assert_eq!(p.model.as_deref(), Some("proj-model"));
+    assert_eq!(config.default_profile.as_deref(), Some("p"));
+
+    // Without the project layer (start dir outside `proj`), the user's
+    // profile fields stand unmerged-with-project: endpoint stays, model
+    // falls back to system dir 1.
+    let paths = config_paths_from(
+        base.path(),
+        opt_path(&user),
+        opt(&xdg_dirs),
+        opt_path(base.path()),
+    );
+    let config = AppConfig::load_from(&paths).unwrap();
+    let p = &config.profiles["p"];
+    assert_eq!(p.endpoint.as_deref(), Some("http://user"));
+    assert_eq!(p.model.as_deref(), Some("sys1-model"));
+}
+
+#[test]
+fn load_for_file_walks_from_the_file_directory() {
+    let base = TempDir::new().unwrap();
+    let proj = base.path().join("proj");
+    write_project_config(&proj, "[profiles.p]\nmodel = \"proj-model\"\n");
+    let other = base.path().join("other");
+    write_project_config(&other, "[profiles.p]\nmodel = \"other-model\"\n");
+
+    let file = proj.join("deep").join("convo.chat.md");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    // A file under `proj` picks up `proj`'s project tier even though
+    // `other`'s config is closer to the filesystem root.
+    let config = AppConfig::load_for_file(&file).unwrap();
+    assert_eq!(config.profiles["p"].model.as_deref(), Some("proj-model"));
+
+    // A file under `other` picks up `other`'s project tier instead.
+    let file2 = other.join("convo.chat.md");
+    let config = AppConfig::load_for_file(&file2).unwrap();
+    assert_eq!(config.profiles["p"].model.as_deref(), Some("other-model"));
+}
+
+#[test]
+fn resolve_llm_frontmatter_wins_over_merged_profile() {
+    // Tier 4 (frontmatter) overrides tiers 1–3 (the merged profile).
     let config = profiled_config();
-    let env = env_map(&[
-        ("CHATFILE_ENDPOINT", "http://env"),
-        ("CHATFILE_MODEL", "env-model"),
-        ("OPENAI_API_BASE", "http://openai"),
-        ("PROFILE_KEY", "k-profile"),
-        ("OPENAI_API_KEY", "k-openai"),
-    ]);
+    let env = env_map(&[("PROFILE_KEY", "k-profile")]);
     let (endpoint, model, api_key) =
         resolve_llm(&config, Some("http://fm"), Some("fm-model"), &env);
     assert_eq!(endpoint, "http://fm");
     assert_eq!(model, "fm-model");
-    // The key still comes from the profile (CHATFILE_API_KEY unset).
+    // The key still comes from the profile's api_key_env variable.
     assert_eq!(api_key.as_deref(), Some("k-profile"));
 }
 
 #[test]
-fn resolve_llm_env_wins_over_profile() {
+fn resolve_llm_partial_frontmatter_keeps_profile_fields() {
+    // Only the endpoint in frontmatter: the model still resolves from the
+    // active profile.
+    let config = profiled_config();
+    let env = env_map(&[("PROFILE_KEY", "k-profile")]);
+    let (endpoint, model, api_key) = resolve_llm(&config, Some("http://fm"), None, &env);
+    assert_eq!(endpoint, "http://fm");
+    assert_eq!(model, "profile-model");
+    assert_eq!(api_key.as_deref(), Some("k-profile"));
+}
+
+#[test]
+fn resolve_llm_reads_no_config_env_variables() {
+    // CHATFILE_* / OPENAI_* variables are no longer read for endpoint,
+    // model, or key: with none of them honored, the result equals the
+    // profile-only resolution.
     let config = profiled_config();
     let env = env_map(&[
         ("CHATFILE_ENDPOINT", "http://env"),
-        ("PROFILE_KEY", "k-profile"),
-    ]);
-    let (endpoint, model, api_key) = resolve_llm(&config, None, None, &env);
-    assert_eq!(endpoint, "http://env");
-    // CHATFILE_MODEL unset: the profile's model applies.
-    assert_eq!(model, "profile-model");
-    assert_eq!(api_key.as_deref(), Some("k-profile"));
-}
-
-#[test]
-fn resolve_llm_profile_wins_over_openai_env() {
-    let config = profiled_config();
-    let env = env_map(&[("OPENAI_API_BASE", "http://openai")]);
-    let (endpoint, model, _api_key) = resolve_llm(&config, None, None, &env);
-    assert_eq!(endpoint, "http://profile");
-    assert_eq!(model, "profile-model");
-    // No PROFILE_KEY and no CHATFILE_API_KEY: fall through to OPENAI_API_KEY.
-    let env = env_map(&[("OPENAI_API_KEY", "k-openai")]);
-    let (_, _, api_key) = resolve_llm(&config, None, None, &env);
-    assert_eq!(api_key.as_deref(), Some("k-openai"));
-}
-
-#[test]
-fn resolve_llm_openai_env_wins_over_defaults() {
-    let config = AppConfig::default();
-    let env = env_map(&[
+        ("CHATFILE_MODEL", "env-model"),
+        ("CHATFILE_API_KEY", "k-chatfile"),
         ("OPENAI_API_BASE", "http://openai"),
         ("OPENAI_API_KEY", "k-openai"),
     ]);
     let (endpoint, model, api_key) = resolve_llm(&config, None, None, &env);
-    assert_eq!(endpoint, "http://openai");
-    assert_eq!(model, DEFAULT_MODEL);
-    assert_eq!(api_key.as_deref(), Some("k-openai"));
+    assert_eq!(endpoint, "http://profile");
+    assert_eq!(model, "profile-model");
+    // The key comes only from the profile's api_key_env (PROFILE_KEY unset).
+    assert_eq!(api_key, None);
 }
 
 #[test]
-fn resolve_llm_chatfile_api_key_wins_over_profile_key() {
+fn resolve_llm_api_key_from_profile_env_variable_only() {
     let config = profiled_config();
-    let env = env_map(&[
-        ("CHATFILE_API_KEY", "k-chatfile"),
-        ("PROFILE_KEY", "k-profile"),
-        ("OPENAI_API_KEY", "k-openai"),
-    ]);
+    // Set: the key is read from the named variable.
+    let env = env_map(&[("PROFILE_KEY", "k-profile")]);
     let (_, _, api_key) = resolve_llm(&config, None, None, &env);
-    assert_eq!(api_key.as_deref(), Some("k-chatfile"));
+    assert_eq!(api_key.as_deref(), Some("k-profile"));
+    // Unset or empty: no key (no fallback variables exist).
+    let env = env_map(&[]);
+    let (_, _, api_key) = resolve_llm(&config, None, None, &env);
+    assert_eq!(api_key, None);
+    let env = env_map(&[("PROFILE_KEY", "")]);
+    let (_, _, api_key) = resolve_llm(&config, None, None, &env);
+    assert_eq!(api_key, None);
+    // No active profile: no key.
+    let empty = AppConfig::default();
+    let env = env_map(&[("PROFILE_KEY", "k-profile")]);
+    let (_, _, api_key) = resolve_llm(&empty, None, None, &env);
+    assert_eq!(api_key, None);
 }
 
 #[test]

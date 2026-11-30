@@ -159,7 +159,8 @@ pub struct ToolConfig {
 impl ToolConfig {
     /// Build the config for a conversation file: `scope: folder` selects the
     /// file's own directory, `scope: vault` the nearest ancestor carrying a
-    /// `.chatfile` marker or `.git` entry (falling back to the file's dir).
+    /// `.chatfile/config.toml` project config or a `.git` entry (falling
+    /// back to the file's dir).
     /// The active profile supplies the default scope and tool list; explicit
     /// frontmatter settings win.
     pub fn for_file(fm: &parser::Frontmatter, file: &Path, config: &AppConfig) -> Self {

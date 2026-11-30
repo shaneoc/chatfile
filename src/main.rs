@@ -74,13 +74,25 @@ enum Command {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    let config = config::AppConfig::load()?;
+    // The layered config is loaded per command with the conversation
+    // file's directory as the project-tier start, so a
+    // `.chatfile/config.toml` ancestor of the file is picked up (see
+    // `config::AppConfig::load_for_file`).
     match cli.command {
-        Some(Command::Run { file }) => run(&file, cli.max_output_tokens, &config).await,
-        Some(Command::New { file }) => new(&file, &config),
-        Some(Command::Compact { file }) => compact(&file, cli.max_output_tokens, &config).await,
+        Some(Command::Run { file }) => {
+            let config = config::AppConfig::load_for_file(&file)?;
+            run(&file, cli.max_output_tokens, &config).await
+        }
+        Some(Command::New { file }) => {
+            let config = config::AppConfig::load_for_file(&file)?;
+            new(&file, &config)
+        }
+        Some(Command::Compact { file }) => {
+            let config = config::AppConfig::load_for_file(&file)?;
+            compact(&file, cli.max_output_tokens, &config).await
+        }
         None => match cli.file {
-            Some(file) => open_tui(file, cli.mouse, cli.max_output_tokens, &config).await,
+            Some(file) => open_tui(file, cli.mouse, cli.max_output_tokens).await,
             None => bail!("missing conversation file; try `chatfile --help`"),
         },
     }
@@ -131,7 +143,6 @@ async fn open_tui(
     path: PathBuf,
     mouse: Option<bool>,
     cli_max_output_tokens: Option<u32>,
-    config: &config::AppConfig,
 ) -> Result<()> {
     // Append the extension when none was given; otherwise require it.
     let path = if path.extension().is_none() {
@@ -140,6 +151,7 @@ async fn open_tui(
         path
     };
     require_conversation_ext(&path)?;
+    let config = config::AppConfig::load_for_file(&path)?;
     if !path.exists() {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -148,7 +160,7 @@ async fn open_tui(
                 })?;
             }
         }
-        std::fs::write(&path, default_template(config))
+        std::fs::write(&path, default_template(&config))
             .with_context(|| format!("failed to create {}", path.display()))?;
         eprintln!(
             "[chatfile] created {} with default frontmatter",
@@ -157,7 +169,7 @@ async fn open_tui(
     }
     // The CLI flag overrides the config file when given.
     let mouse = mouse.unwrap_or(config.tui.mouse);
-    tui::run_tui(path, mouse, cli_max_output_tokens, config).await
+    tui::run_tui(path, mouse, cli_max_output_tokens, &config).await
 }
 
 /// `chatfile run <file.chat.md>`

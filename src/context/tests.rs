@@ -23,20 +23,32 @@ fn write(path: &Path, content: &str) {
     fs::write(path, content).unwrap();
 }
 
+/// Write a `.chatfile/config.toml` project config into `dir` so the walk
+/// treats it as a project root (the old `.chatfile` marker file is gone).
+fn write_project_config(dir: &Path) {
+    fs::create_dir_all(dir.join(crate::config::PROJECT_DIR)).unwrap();
+    fs::write(
+        dir.join(crate::config::PROJECT_DIR)
+            .join(crate::config::CONFIG_FILE),
+        "",
+    )
+    .unwrap();
+}
+
 #[test]
 fn no_agents_files_returns_empty() {
     let dir = tempdir("empty");
-    fs::write(dir.join(VAULT_MARKER), "").unwrap(); // bound the walk here
+    write_project_config(&dir); // bound the walk here
     assert!(find_agents_files(&dir).is_empty());
     assert_eq!(collect_agents_context(&dir), "");
     let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn chain_is_root_first_and_bounded_by_marker() {
+fn chain_is_root_first_and_bounded_by_project_root() {
     let root = tempdir("chain");
     write(&root.join(AGENTS_FILE), "ROOT RULES");
-    fs::write(root.join(VAULT_MARKER), "").unwrap(); // bound the walk here
+    write_project_config(&root); // bound the walk here
     let mid = root.join("a").join("b");
     write(&mid.join(AGENTS_FILE), "MID RULES");
     let leaf = mid.join("c");
@@ -60,7 +72,8 @@ fn unbounded_chain_reaches_filesystem_root() {
     let base = tempdir("unbounded");
     let leaf = base.join("a").join("b");
     fs::create_dir_all(&leaf).unwrap();
-    // No .git / .chatfile anywhere below: the chain must end at "/".
+    // No .git entry or .chatfile/config.toml anywhere below: the chain
+    // must end at "/".
     let chain = agent_chain(&leaf);
     assert_eq!(chain[0], leaf);
     assert_eq!(chain.last().map(|p| p.as_path()), Some(Path::new("/")));
@@ -70,7 +83,7 @@ fn unbounded_chain_reaches_filesystem_root() {
 #[test]
 fn git_root_stops_the_walk() {
     let base = tempdir("git");
-    // Sibling of the vault root: must never be collected.
+    // Sibling of the project root: must never be collected.
     write(&base.join("sibling").join(AGENTS_FILE), "SHOULD NOT SEE");
     let root = base.join("vault");
     write(&root.join(AGENTS_FILE), "VAULT RULES");
@@ -90,10 +103,10 @@ fn git_root_stops_the_walk() {
 }
 
 #[test]
-fn vault_marker_stops_the_walk() {
-    let root = tempdir("vault");
-    write(&root.join(AGENTS_FILE), "VAULT RULES");
-    fs::write(root.join(VAULT_MARKER), "").unwrap();
+fn project_config_stops_the_walk() {
+    let root = tempdir("projroot");
+    write(&root.join(AGENTS_FILE), "PROJECT RULES");
+    write_project_config(&root);
     let deep = root.join("notes");
     fs::create_dir_all(&deep).unwrap();
 
@@ -106,7 +119,7 @@ fn vault_marker_stops_the_walk() {
 #[test]
 fn missing_or_empty_agents_files_are_skipped() {
     let root = tempdir("sparse");
-    fs::write(root.join(VAULT_MARKER), "").unwrap();
+    write_project_config(&root);
     write(&root.join(AGENTS_FILE), "   \n"); // whitespace only
     let deep = root.join("d");
     fs::create_dir_all(&deep).unwrap();
@@ -118,7 +131,7 @@ fn missing_or_empty_agents_files_are_skipped() {
 fn build_system_prompt_combines_context_and_system_section() {
     let dir = tempdir("sysprompt");
     write(&dir.join(AGENTS_FILE), "Vault rules.");
-    fs::write(dir.join(VAULT_MARKER), "").unwrap();
+    write_project_config(&dir);
     let md = dir.join("conv.md");
     fs::write(&md, "").unwrap();
 

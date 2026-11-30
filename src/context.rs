@@ -1,5 +1,5 @@
 //! Hierarchical context: walk upward from a conversation file's directory
-//! toward the vault root, collecting `AGENTS.md` files along the way.
+//! toward the project root, collecting `AGENTS.md` files along the way.
 //!
 //! The returned system-prompt fragment is ordered **root-first** (most
 //! general instructions first, most specific last), mirroring how layered
@@ -7,22 +7,29 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::config::{CONFIG_FILE, PROJECT_DIR};
+
 /// Name of the per-directory context file.
 pub const AGENTS_FILE: &str = "AGENTS.md";
 
-/// Marker file that designates a non-git vault root.
-const VAULT_MARKER: &str = ".chatfile";
+/// Whether `dir` is a project root: it carries a `.git` entry or a
+/// `.chatfile/config.toml` project config (which replaces the old
+/// `.chatfile` marker file).
+pub fn is_project_root(dir: &Path) -> bool {
+    dir.join(".git").exists() || dir.join(PROJECT_DIR).join(CONFIG_FILE).is_file()
+}
 
 /// Directories from `start_dir` up to (and including) the boundary.
 ///
-/// The walk stops at the first directory containing a `.git` entry or a
-/// `.chatfile` marker file, or at the filesystem root. Order: start dir first.
+/// The walk stops at the first project root (a `.git` entry or a
+/// `.chatfile/config.toml` file) or at the filesystem root. Order: start
+/// dir first.
 pub fn agent_chain(start_dir: &Path) -> Vec<PathBuf> {
     let mut chain: Vec<PathBuf> = Vec::new();
     let mut dir: Option<&Path> = Some(start_dir);
     while let Some(d) = dir {
         chain.push(d.to_path_buf());
-        if d.join(".git").exists() || d.join(VAULT_MARKER).exists() {
+        if is_project_root(d) {
             break; // boundary reached (inclusive)
         }
         dir = d.parent();

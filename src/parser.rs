@@ -239,7 +239,8 @@ pub enum Scope {
     /// The conversation file's own directory (default).
     #[default]
     Folder,
-    /// The vault root (nearest ancestor with a `.chatfile` marker or `.git`).
+    /// The project root (nearest ancestor with a `.chatfile/config.toml`
+    /// project config or a `.git` entry).
     Vault,
 }
 

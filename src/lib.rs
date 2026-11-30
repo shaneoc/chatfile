@@ -8,9 +8,11 @@
 //!
 //! # Modules
 //!
-//! - [`config`] — XDG-compliant TOML configuration
-//!   (`$XDG_CONFIG_HOME/chatfile/config.toml`, `$XDG_CONFIG_DIRS`): profiles,
-//!   sandbox policy, TUI settings, and prompt overrides.
+//! - [`config`] — layered TOML configuration: system
+//!   (`$XDG_CONFIG_DIRS`), user (`$XDG_CONFIG_HOME`), project (the nearest
+//!   `.chatfile/config.toml` ancestor of the conversation file), and
+//!   frontmatter overrides: profiles, sandbox policy, TUI settings, and
+//!   prompt overrides.
 //! - [`parser`] — parse and serialize `.chat.md` files (frontmatter, turns,
 //!   persisted tool results, reasoning blocks).
 //! - [`repo_map`] — repository map (`repo_map`) and symbol-reference lookup
@@ -18,8 +20,9 @@
 //!   analysis with exact line spans, a `.gitignore`-aware walker, and
 //!   per-language dispatch hooks.
 //! - [`context`] — hierarchical `AGENTS.md` context: walk up from the
-//!   conversation file to the vault root (a `.git` or `.chatfile` marker)
-//!   and concatenate the instructions found along the way.
+//!   conversation file to the project root (a `.git` entry or a
+//!   `.chatfile/config.toml` project config) and concatenate the
+//!   instructions found along the way.
 //! - [`llm`] — OpenAI-compatible `/v1/chat/completions` client with SSE
 //!   streaming, including tool-call fragments and `reasoning_content`.
 //! - [`tools`] — built-in tools (`list_files`, `read_file`, `read_pdf`

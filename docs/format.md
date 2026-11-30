@@ -65,7 +65,7 @@ Supported fields (in serialization order):
 | `endpoint`    | string | *(none)* | Full `/v1/chat/completions` URL.                                      |
 | `max_output_tokens` | positive integer | *(none)* | Cap on the model's output per response; sent as `max_tokens` in the API request (omitted when unset, leaving the endpoint's default in effect). `0` and non-integers are frontmatter errors (§4.1). |
 | `tools`       | bool   | `true`   | Enable built-in tools. **Lenient deserialization**: any non-boolean YAML value (e.g. the legacy free-form `tools:` list) reads as `true`. |
-| `scope`       | string | `folder` | `folder` or `vault`: which directory file tools operate in.           |
+| `scope`       | string | `folder` | `folder` or `vault`: which directory file tools operate in (`folder` = the file's own directory; `vault` = the project root, the nearest ancestor carrying a `.git` entry or a `.chatfile/config.toml` project config). |
 | `network`     | bool   | `false`  | Allow `fetch_url` and shared-net sandboxed bash.                      |
 | `allow_shell` | bool   | `false`  | Allow the `bash` tool.                                                |
 
@@ -771,7 +771,9 @@ Every outgoing `/v1/chat/completions` request (`run`, the TUI, and
 1. **System first.** If the file's first section is `**System**`, send it as
    the leading `role: "system"` message, unchanged. Callers then replace its
    content with the hierarchical prompt (the system section plus every
-   `AGENTS.md` from the file's directory up to the vault root), so the wire
+   `AGENTS.md` from the file's directory up to the project root — the
+    nearest ancestor carrying a `.git` entry or a `.chatfile/config.toml`
+    project config), so the wire
    message is identical to what pre-compaction requests sent.
 2. **Find the boundary.** Take the **last** section whose `compact` value
    is `true` or `activate` — among all sections, *except* a trailing

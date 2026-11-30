@@ -2,6 +2,14 @@ use super::*;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+/// Mark `dir` as a project root (`.chatfile/config.toml`) so the
+/// hierarchical `AGENTS.md` walk is bounded there.
+fn bound_walk_at(dir: &std::path::Path) {
+    let proj = dir.join(config::PROJECT_DIR);
+    std::fs::create_dir_all(&proj).unwrap();
+    std::fs::write(proj.join(config::CONFIG_FILE), "").unwrap();
+}
+
 /// A one-shot mock `/v1/chat/completions` server: answers every request with
 /// `raw_response` and records each request body (headers stripped).
 async fn mock_completions(raw_response: Vec<u8>) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
@@ -72,7 +80,7 @@ async fn compact_appends_request_and_summary_turns() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     // Bound the AGENTS.md walk to this directory and give it context.
-    std::fs::write(dir.join(".chatfile"), "").unwrap();
+    bound_walk_at(&dir);
     std::fs::write(dir.join("AGENTS.md"), "You are terse.").unwrap();
 
     let raw = b"HTTP/1.1 200 OK\r\n\
@@ -143,7 +151,7 @@ async fn run_sends_max_tokens_from_flag_or_frontmatter_and_omits_it_when_unset()
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     // Bound the AGENTS.md walk to this directory.
-    std::fs::write(dir.join(".chatfile"), "").unwrap();
+    bound_walk_at(&dir);
 
     let raw = b"HTTP/1.1 200 OK\r\n\
 Content-Type: text/event-stream\r\n\
@@ -199,7 +207,7 @@ async fn run_auto_compacts_before_turn_when_persisted_usage_crosses_threshold() 
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     // Bound the AGENTS.md walk to this directory.
-    std::fs::write(dir.join(".chatfile"), "").unwrap();
+    bound_walk_at(&dir);
 
     // The compaction summary (with usage) and the real reply (with usage).
     let summary = b"HTTP/1.1 200 OK\r\n\

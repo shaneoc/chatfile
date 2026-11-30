@@ -14,15 +14,19 @@ conversations stored as plain Markdown files inside nested directories.
    leading horizontal rule); every later section is preceded by a `---`
    horizontal rule. Conversation files are saved with a `.chat.md` extension.
 2. **Hierarchical Context:** Before sending a prompt, walk up from the `.md`
-   file's directory to the vault root and concatenate any `AGENTS.md` files
-   found into the system prompt. The vault root is identified by the existence
-   of a .chatfile file. Every request carries exactly one system message,
+   file's directory to the project root and concatenate any `AGENTS.md` files
+   found into the system prompt. The project root is identified by the
+   existence of a `.git` entry or a `.chatfile/config.toml` project config
+   (the `.chatfile` directory replaces the old `.chatfile` marker file).
+   Every request carries exactly one system message,
    always first: the `AGENTS.md` context followed by the file's `**System**`
    section content (when present).
 3. **OpenAI-Compatible Backend:** Target
    `http://localhost:9000/v1/chat/completions` (`llama.cpp`) by default,
    supporting streaming responses and multi-turn tool calling, with
-   configurable cloud endpoints/API keys via environment variables.
+   configurable cloud endpoints via named config profiles (API keys are
+   referenced by the profile's `api_key_env` variable name, never stored in
+   config files).
 
 ## File Format Spec
 - `docs/format.md` is the authoritative specification of the `.chat.md` file
@@ -38,17 +42,20 @@ conversations stored as plain Markdown files inside nested directories.
 - `src/lib.rs` — crate root; exposes the public modules so docs.rs renders
   complete documentation.
 - `src/main.rs` — thin CLI entrypoint (`chatfile <file>` with a `--mouse`
-  override, `run`, `compact`, `new`); loads the XDG config once and threads
-  it through.
-- `src/config.rs` — XDG-compliant TOML configuration (`config.toml`): named
-  endpoint/model profiles, sandbox policy, TUI settings, prompt overrides;
-  `resolve_llm` implements the precedence chain frontmatter > `CHATFILE_*`
-  env > active profile > `OPENAI_*` env > built-in defaults.
+  override, `run`, `compact`, `new`); loads the layered config per
+  conversation file (project tier walked from the file's directory) and
+  threads it through.
+- `src/config.rs` — layered TOML configuration (`config.toml`): system
+  (`$XDG_CONFIG_DIRS`) < user (`$XDG_CONFIG_HOME`) < project (the nearest
+  `.chatfile/config.toml` ancestor of the conversation file) < frontmatter.
+  Named endpoint/model profiles, sandbox policy, TUI settings, prompt
+  overrides; `resolve_llm` implements the precedence chain frontmatter >
+  active profile (as merged from the config layers) > built-in defaults.
 - `src/parser.rs` — parse/serialize `.chat.md` files: frontmatter, turn
   boundaries, persisted tool turns, reasoning tags; `to_messages` folds the
   file into OpenAI wire-format messages.
-- `src/context.rs` — hierarchical `AGENTS.md` walk to the vault root (`.git`
-  or `.chatfile` marker) and system-prompt assembly.
+- `src/context.rs` — hierarchical `AGENTS.md` walk to the project root
+  (`.git` or `.chatfile/config.toml`) and system-prompt assembly.
 - `src/llm.rs` — OpenAI-compatible streaming client (SSE deltas, reasoning,
   streamed tool-call fragments), context-window assembly
   (`build_api_messages`, `set_system_prompt`), and conversation compaction

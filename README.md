@@ -20,9 +20,10 @@ editable by hand, and portable between tools.
 - **Plain-file conversations** — one `.chat.md` per conversation; reasoning
   (from thinking models) is persisted inline between `think` / `endthink` tags.
 - **Hierarchical context** — before each turn, chatfile walks up from the
-  file's directory to the vault root (the nearest ancestor containing a `.git`
-  entry or a `.chatfile` marker file) and concatenates every `AGENTS.md` found
-  along the way into the system prompt, most general first.
+  file's directory to the project root (the nearest ancestor containing a
+  `.git` entry or a `.chatfile/config.toml` project config) and concatenates
+  every `AGENTS.md` found along the way into the system prompt, most general
+  first.
 - **Interactive TUI** — a `ratatui` terminal UI with per-role styling, live
   streaming, cancel (Ctrl+C), and keyboard/mouse-wheel scrolling; `run` mode
   streams the next assistant turn to stdout for scripting (e.g. from Neovim).
@@ -63,17 +64,12 @@ With no configuration, chatfile targets llama.cpp at
 
 ### Environment variables
 
-Frontmatter in the `.chat.md` file wins over environment variables; the
-`CHATFILE_*` variables win over the standard OpenAI-compatible ones, and both
-win over a named profile from `config.toml` (see [Configuration](#configuration)).
-
-| Variable            | Meaning                                          |
-| ------------------- | ------------------------------------------------ |
-| `CHATFILE_ENDPOINT` | Full `/v1/chat/completions` URL                  |
-| `OPENAI_API_BASE`   | Same, honored when `CHATFILE_ENDPOINT` is unset  |
-| `CHATFILE_MODEL`    | Model name                                       |
-| `CHATFILE_API_KEY`  | Bearer token for cloud endpoints                 |
-| `OPENAI_API_KEY`    | Same, honored when `CHATFILE_API_KEY` is unset   |
+chatfile reads **no** `CHATFILE_*` or `OPENAI_*` configuration variables:
+endpoint, model, and every other setting come from the layered
+`config.toml` files and the `.chat.md` frontmatter (see
+[Configuration](#configuration)). The only environment access is the active
+profile's `api_key_env` variable — the variable *named* by the config holds
+the bearer token for cloud endpoints, so keys never live in config files.
 
 ### Conversation frontmatter
 
@@ -81,7 +77,7 @@ win over a named profile from `config.toml` (see [Configuration](#configuration)
 ---
 model: unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF:Q8_0
 endpoint: http://localhost:9000/v1/chat/completions
-scope: folder        # tools operate in the file's directory (default) or the vault root
+scope: folder        # tools operate in the file's directory (default) or the project root
 tools: true          # enable built-in tools (default true; false disables them all)
 network: false       # allow fetch_url and shared-net bash (default false)
 allow_shell: false   # allow the bash tool (default false)
@@ -90,9 +86,10 @@ allow_shell: false   # allow the bash tool (default false)
 
 - `scope: folder` (default) — file tools operate in the conversation file's own
   directory.
-- `scope: vault` — file tools operate in the vault root (nearest ancestor with
-  a `.git` entry or `.chatfile` marker). The `AGENTS.md` context walk always
-  goes to the vault root regardless of scope.
+- `scope: vault` — file tools operate in the project root (nearest ancestor
+  with a `.git` entry or `.chatfile/config.toml` project config). The
+  `AGENTS.md` context walk always goes to the project root regardless of
+  scope.
 
 ### Turn headers
 
@@ -116,22 +113,32 @@ tool turns, and the full error catalog — lives in
 
 ## Configuration
 
-chatfile reads an optional TOML config file from the standard XDG locations,
-lowest priority first:
+The effective configuration is the merge of up to four layers, lowest
+priority first (a later layer overrides an earlier one at the field and
+profile level):
 
-1. `<dir>/chatfile/config.toml` for each directory in `$XDG_CONFIG_DIRS`
-   (colon-separated; per the XDG spec the *first* entry has the *highest*
-   priority), falling back to `/etc/xdg/chatfile/config.toml` when the
-   variable is unset or empty.
-2. `$XDG_CONFIG_HOME/chatfile/config.toml`, falling back to
+1. **System** — `<dir>/chatfile/config.toml` for each directory in
+   `$XDG_CONFIG_DIRS` (colon-separated; per the XDG spec the *first* entry
+   has the *highest* priority), falling back to
+   `/etc/xdg/chatfile/config.toml` when the variable is unset or empty.
+2. **User** — `$XDG_CONFIG_HOME/chatfile/config.toml`, falling back to
    `~/.config/chatfile/config.toml` when `$XDG_CONFIG_HOME` is unset or empty.
+3. **Project** — the `.chatfile/config.toml` of the nearest ancestor
+   directory of the conversation file's directory (or of the current working
+   directory when no file is given), found by walking upward and taking the
+   first one. A `.chatfile` directory with a `config.toml` designates the
+   project root: it bounds the hierarchical `AGENTS.md` walk and the
+   `scope: vault` working directory (alongside a `.git` entry).
+4. **Frontmatter** — the top-level YAML frontmatter of the `.chat.md` file
+   overrides the resolved profile's settings for the session (`model`,
+   `endpoint`, `max_output_tokens`).
 
-A file may name any subset of the keys; unnamed keys keep the value from the
-layer below, and missing files are skipped. A file that exists but is not
+Each file may name any subset of the keys; unnamed keys keep the value from
+the layer below, and missing files are skipped. A file that exists but is not
 valid TOML is a hard error. Every field in the schema below is optional:
 
 ```toml
-# The profile used when frontmatter and CHATFILE_* env vars are unset.
+# The profile used unless the frontmatter overrides model/endpoint.
 default_profile = "local"
 
 [profiles.local]
@@ -168,13 +175,14 @@ Keep it short."""
 
 ### LLM resolution precedence
 
-`.chat.md` frontmatter > `CHATFILE_*` environment variables > the active
-profile (`default_profile`) > standard `OPENAI_*` variables > built-in
-defaults (llama.cpp at `http://localhost:9000/v1/chat/completions`, model
-`local-model`). The API key resolves as `CHATFILE_API_KEY` > the active
-profile's `api_key_env` variable > `OPENAI_API_KEY`. A profile's `tools`
-allow-list and `scope` apply to conversations that do not override them in
-frontmatter; `fetch_url` and `bash` still require the frontmatter's
+`.chat.md` frontmatter > the active profile (`default_profile`, as merged
+from the system, user, and project config layers) > built-in defaults
+(llama.cpp at `http://localhost:9000/v1/chat/completions`, model
+`local-model`). No `CHATFILE_*` or `OPENAI_*` environment variables are read;
+the API key resolves exclusively from the active profile's `api_key_env`
+variable (unset or empty variable → no key). A profile's `tools` allow-list
+and `scope` apply to conversations that do not override them in frontmatter;
+`fetch_url` and `bash` still require the frontmatter's
 `network`/`allow_shell` flags.
 
 The `[tui] mouse` setting (default `true`) can be overridden per invocation
