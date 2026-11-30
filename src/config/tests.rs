@@ -704,7 +704,7 @@ fn profiled_config() -> AppConfig {
 }
 
 /// A fixed environment for the resolution tests (only `api_key_env` values
-/// are consulted; no config comes from the environment anymore).
+/// are consulted).
 fn env_map<'a>(vars: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
     move |name| {
         vars.iter()

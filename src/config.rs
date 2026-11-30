@@ -15,11 +15,10 @@
 //! 3. **Project:** the `.chatfile/config.toml` of the nearest ancestor
 //!    directory of the conversation file's directory (or of the current
 //!    working directory when no file is known yet), walking upward and
-//!    taking the first one found. The `.chatfile` directory replaces the
-//!    old `.chatfile` marker file: it carries the project config and
-//!    designates the project root (alongside a `.git` entry) — the boundary
-//!    of the hierarchical `AGENTS.md` walk and of the `scope: vault`
-//!    working directory.
+//!    taking the first one found. The `.chatfile` directory contains the
+//!    project config and designates the project root (alongside a `.git`
+//!    entry) — the boundary of the hierarchical `AGENTS.md` walk and of the
+//!    `scope: vault` working directory.
 //! 4. **Frontmatter:** the top-level YAML frontmatter of the `.chat.md`
 //!    file overrides the resolved profile's settings for the session
 //!    (`model`, `endpoint`, `max_output_tokens`; see [`resolve_llm`] and
@@ -48,8 +47,7 @@ use serde::{Deserialize, Serialize};
 pub const CONFIG_DIR: &str = "chatfile";
 
 /// The project-tier directory name: a `.chatfile` directory in a project
-/// root, whose `config.toml` is the project-tier config file (it replaces
-/// the old `.chatfile` marker file).
+/// root, whose `config.toml` is the project-tier config file.
 pub const PROJECT_DIR: &str = ".chatfile";
 
 /// The app's configuration file name.

@@ -24,7 +24,7 @@ fn write(path: &Path, content: &str) {
 }
 
 /// Write a `.chatfile/config.toml` project config into `dir` so the walk
-/// treats it as a project root (the old `.chatfile` marker file is gone).
+/// treats it as a project root.
 fn write_project_config(dir: &Path) {
     fs::create_dir_all(dir.join(crate::config::PROJECT_DIR)).unwrap();
     fs::write(

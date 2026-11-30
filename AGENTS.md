@@ -1,6 +1,5 @@
 # Project Specification: chatfile
-Build a fast, single-binary Rust CLI and web server for managing LLM
-conversations stored as plain Markdown files inside nested directories.
+A Rust CLI for managing LLM conversations stored as plain Markdown files.
 
 ## Core Design Principles
 1. **Plain-Text First:** Every conversation is a standard Markdown file with
@@ -16,8 +15,7 @@ conversations stored as plain Markdown files inside nested directories.
 2. **Hierarchical Context:** Before sending a prompt, walk up from the `.md`
    file's directory to the project root and concatenate any `AGENTS.md` files
    found into the system prompt. The project root is identified by the
-   existence of a `.git` entry or a `.chatfile/config.toml` project config
-   (the `.chatfile` directory replaces the old `.chatfile` marker file).
+   existence of a `.git` entry or a `.chatfile/config.toml` project config.
    Every request carries exactly one system message,
    always first: the `AGENTS.md` context followed by the file's `**System**`
    section content (when present).

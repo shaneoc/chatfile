@@ -62,15 +62,6 @@ chatfile new notes
 With no configuration, chatfile targets llama.cpp at
 `http://localhost:9000/v1/chat/completions` with model `local-model`.
 
-### Environment variables
-
-chatfile reads **no** `CHATFILE_*` or `OPENAI_*` configuration variables:
-endpoint, model, and every other setting come from the layered
-`config.toml` files and the `.chat.md` frontmatter (see
-[Configuration](#configuration)). The only environment access is the active
-profile's `api_key_env` variable — the variable *named* by the config holds
-the bearer token for cloud endpoints, so keys never live in config files.
-
 ### Conversation frontmatter
 
 ```yaml
@@ -178,8 +169,7 @@ Keep it short."""
 `.chat.md` frontmatter > the active profile (`default_profile`, as merged
 from the system, user, and project config layers) > built-in defaults
 (llama.cpp at `http://localhost:9000/v1/chat/completions`, model
-`local-model`). No `CHATFILE_*` or `OPENAI_*` environment variables are read;
-the API key resolves exclusively from the active profile's `api_key_env`
+`local-model`). The API key resolves from the active profile's `api_key_env`
 variable (unset or empty variable → no key). A profile's `tools` allow-list
 and `scope` apply to conversations that do not override them in frontmatter;
 `fetch_url` and `bash` still require the frontmatter's
