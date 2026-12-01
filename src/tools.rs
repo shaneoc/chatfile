@@ -19,7 +19,7 @@ use anyhow::{Context, Result, bail};
 use futures::StreamExt;
 use serde_json::{Value as Json, json};
 
-use crate::config::{AppConfig, ReasoningHistory, SandboxConfig};
+use crate::config::{ReasoningHistory, SandboxConfig, Session};
 use crate::context;
 use crate::llm::{
     AssistantTurn, Client, CompletedToolCall, FinishReason, Message, StreamDelta, TokenUsage,
@@ -32,9 +32,10 @@ use crate::sandbox;
 /// Maximum LLM round-trips per user turn before the loop gives up.
 pub const MAX_TOOL_ITERATIONS: usize = 15;
 
-/// All built-in tool names. This is the default allow-list when the active
-/// profile does not restrict tools with a `tools` list; `fetch_url` and
-/// `bash` are additionally gated by the frontmatter's `network`/`allow_shell`.
+/// All built-in tool names. This is the default allow-list when no tier of
+/// the tool chain (mode, profile, or provider) restricts tools with a
+/// `tools` list; `fetch_url` and `bash` are additionally gated by the
+/// frontmatter's `network`/`allow_shell`.
 pub const DEFAULT_TOOLS: &[&str] = &[
     "list_files",
     "read_file",
@@ -128,7 +129,7 @@ fn split_existing(path: &Path) -> (PathBuf, PathBuf) {
 // ---------------------------------------------------------------------------
 
 /// Per-conversation tool configuration, derived from frontmatter with the
-/// app config supplying defaults (frontmatter wins).
+/// resolved session supplying defaults (frontmatter wins).
 #[derive(Debug, Clone)]
 pub struct ToolConfig {
     /// Whether built-in tools are enabled at all (frontmatter `tools`).
@@ -138,20 +139,21 @@ pub struct ToolConfig {
     /// Allow the `bash` tool.
     pub allow_shell: bool,
     /// The directory file tools operate in (from frontmatter `scope`, with
-    /// the active profile's `scope` as the fallback default).
+    /// the active provider's `scope` as the fallback default).
     pub work_dir: PathBuf,
-    /// Tool names enabled for this conversation (the active profile's
-    /// `tools` list); `None` means all built-in file tools.
+    /// Tool names enabled for this conversation (the session's resolved
+    /// `tools` allow-list: mode → profile → provider); `None` means all
+    /// built-in file tools.
     pub allowed_tools: Option<Vec<String>>,
     /// Sandbox policy for the `bash` tool (from `[sandbox]` in
     /// `config.toml`, with built-in defaults).
     pub sandbox: SandboxConfig,
     /// Hard cap on tool output bytes fed back to the model (and persisted),
-    /// from the active profile's `max_tool_output_bytes` (falling back to
+    /// from the active provider's `max_tool_output_bytes` (falling back to
     /// [`MAX_TOOL_OUTPUT`]).
     pub max_tool_output_bytes: usize,
     /// Which assistant turns' persisted reasoning is re-sent as
-    /// `reasoning_content`, from the active profile's `reasoning_history`
+    /// `reasoning_content`, from the active provider's `reasoning_history`
     /// (falling back to the default, [`ReasoningHistory::ActiveTurn`]).
     pub reasoning_history: ReasoningHistory,
 }
@@ -161,22 +163,19 @@ impl ToolConfig {
     /// file's own directory, `scope: vault` the nearest ancestor carrying a
     /// `.chatfile/config.toml` project config or a `.git` entry (falling
     /// back to the file's dir).
-    /// The active profile supplies the default scope and tool list; explicit
-    /// frontmatter settings win.
-    pub fn for_file(fm: &parser::Frontmatter, file: &Path, config: &AppConfig) -> Self {
+    /// The session supplies the default scope, the resolved tool allow-list,
+    /// and the remaining provider-tier settings; explicit frontmatter
+    /// settings win.
+    pub fn for_session(fm: &parser::Frontmatter, file: &Path, session: &Session) -> Self {
         let file_dir = file
             .parent()
             .map(Path::to_path_buf)
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| PathBuf::from("."));
         // The frontmatter's scope is a concrete value (default `folder`), so
-        // an explicit `scope: vault` wins; otherwise the profile's default
+        // an explicit `scope: vault` wins; otherwise the provider's default
         // applies (the format itself treats `folder` as the absent value).
-        let scope = if fm.scope == parser::Scope::Vault
-            || config
-                .active_profile()
-                .and_then(|p| p.scope.as_deref())
-                .is_some_and(|s| s == "vault")
+        let scope = if fm.scope == parser::Scope::Vault || session.scope.as_deref() == Some("vault")
         {
             parser::Scope::Vault
         } else {
@@ -184,10 +183,15 @@ impl ToolConfig {
         };
         let work_dir = match scope {
             parser::Scope::Folder => file_dir,
-            parser::Scope::Vault => context::agent_chain(&file_dir)
-                .last()
-                .cloned()
-                .unwrap_or(file_dir),
+            parser::Scope::Vault => {
+                // The chain ends at the project root when one exists; when
+                // none does, the walk runs to the filesystem root, and the
+                // file's own directory applies instead.
+                match context::agent_chain(&file_dir).last() {
+                    Some(last) if context::is_project_root(last) => last.clone(),
+                    _ => file_dir,
+                }
+            }
         };
         // Canonicalize so relative `work_dir`s (e.g. `.` when the file was
         // passed without a directory component) still prefix-match the
@@ -198,24 +202,18 @@ impl ToolConfig {
             network: fm.network,
             allow_shell: fm.allow_shell,
             work_dir,
-            allowed_tools: config.active_profile().and_then(|p| p.tools.clone()),
-            sandbox: config.sandbox.clone(),
-            max_tool_output_bytes: config
-                .active_profile()
-                .and_then(|p| p.max_tool_output_bytes)
-                .unwrap_or(MAX_TOOL_OUTPUT),
-            reasoning_history: config
-                .active_profile()
-                .and_then(|p| p.reasoning_history)
-                .unwrap_or_default(),
+            allowed_tools: session.allowed_tools.clone(),
+            sandbox: session.sandbox.clone(),
+            max_tool_output_bytes: session.max_tool_output_bytes.unwrap_or(MAX_TOOL_OUTPUT),
+            reasoning_history: session.reasoning_history,
         }
     }
 }
 
 /// Everything needed to run automatic compaction (§5.4 of `docs/format.md`):
 /// the conversation file the compaction turns are persisted into, the
-/// threshold settings from the active profile, and the request ingredients
-/// (system prompt, compaction prompt override, model name).
+/// threshold settings from the active provider, and the request ingredients
+/// (system prompt, resolved compaction prompt, model name).
 #[derive(Debug, Clone)]
 pub struct AutoCompact {
     /// The conversation file to persist the `compact: pending` request turn
@@ -232,11 +230,12 @@ pub struct AutoCompact {
     /// staged compaction (stage 2, `compact: activate`); `None` keeps the
     /// built-in default of 92.
     pub compact_activate_percent: Option<u8>,
-    /// The hierarchical system prompt overlaid on the compaction request
+    /// The session's system prompt overlaid on the compaction request
     /// (see [`crate::context::build_system_prompt`]).
     pub system_prompt: String,
-    /// Override for the `compact: true` request body (`[prompts] compact`),
-    /// when set.
+    /// The resolved compaction prompt (mode → profile → provider →
+    /// top-level `compaction_prompt`), when set; `None` uses the built-in
+    /// instruction.
     pub compact_prompt: Option<String>,
     /// Model name recorded on the persisted summary turn.
     pub model: String,
@@ -247,7 +246,8 @@ pub struct AutoCompact {
 // ---------------------------------------------------------------------------
 
 /// The OpenAI `tools` array for the request body. Empty when tools are
-/// disabled or no tool is permitted by the frontmatter/profile.
+/// disabled or no tool is permitted by the resolved allow-list (mode →
+/// profile → provider) and frontmatter gates.
 pub fn tool_schemas(config: &ToolConfig) -> Vec<Json> {
     if !config.enabled {
         return Vec::new();
@@ -1131,6 +1131,7 @@ pub fn tool_turn(name: &str, id: &str, output: &str) -> parser::Turn {
                 ("tool".to_string(), name.to_string()),
                 ("id".to_string(), id.to_string()),
             ],
+            mode: None,
             compact: parser::CompactState::None,
             length_limit_reached: false,
             content_filtered: false,
@@ -1175,6 +1176,7 @@ pub fn assistant_turn(
         meta: parser::TurnMeta {
             timestamp: Some(parser::now_timestamp()),
             tags,
+            mode: None,
             compact: parser::CompactState::None,
             length_limit_reached,
             content_filtered,

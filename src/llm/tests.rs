@@ -887,6 +887,41 @@ fn set_system_prompt_empty_is_noop() {
 }
 
 // ---------------------------------------------------------------------------
+// Mode switches (KV-cache-safe; §2.6 of docs/format.md)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn mode_switch_content_prepends_the_switch_prompt() {
+    // A set switch prompt: the prompt, a blank line, then the user's text.
+    assert_eq!(
+        mode_switch_content(Some("Plan only; do not build."), "do it"),
+        "Plan only; do not build.\n\ndo it"
+    );
+    // Surrounding whitespace is trimmed off the prompt.
+    assert_eq!(
+        mode_switch_content(Some("  Plan.  "), "do it"),
+        "Plan.\n\ndo it"
+    );
+    // An unset or blank prompt leaves the user's text untouched.
+    assert_eq!(mode_switch_content(None, "do it"), "do it");
+    assert_eq!(mode_switch_content(Some("   "), "do it"), "do it");
+}
+
+#[test]
+fn mode_tagged_user_turn_projects_as_a_plain_user_message() {
+    // The `mode:` header tag marks the switch turn; the switch prompt rides
+    // inside the user's message — no separate transition turn and no
+    // system-message rewrite, so the outgoing request stays a strict
+    // extension of the previous one.
+    let c = conv("**User** | mode: planning\n\nPlan only; do not build.\n\ndo it\n");
+    assert_eq!(c.last_mode(), Some("planning"));
+    assert_eq!(
+        pairs(&build_api_messages(&c, ReasoningHistory::None)),
+        vec![("user", "Plan only; do not build.\n\ndo it")]
+    );
+}
+
+// ---------------------------------------------------------------------------
 // build_api_messages: reasoning history (reasoning_content)
 // ---------------------------------------------------------------------------
 

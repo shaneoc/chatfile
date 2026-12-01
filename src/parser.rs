@@ -172,6 +172,15 @@ pub struct TurnMeta {
     pub timestamp: Option<String>,
     /// Arbitrary `key: value` tags (e.g. `("model", "local-model")`).
     pub tags: Vec<(String, String)>,
+    /// The header's `mode` tag (an operational-mode switch marker; see
+    /// §2.6 of `docs/format.md`): `mode: <name>` on `**User**` headers
+    /// only, where `<name>` must be a mode defined under the active
+    /// profile's `[profiles.<p>.modes]`. The conversation's current mode is
+    /// the last such tag in file order (see
+    /// [`Conversation::last_mode`]). Lifted out of [`TurnMeta::tags`] on
+    /// parse so it has a stable, role-checked position in the rendered
+    /// header.
+    pub mode: Option<String>,
     /// The header's `compact` tag (a context-compaction marker; see §2.2
     /// and §5 of `docs/format.md`): `true` and `pending` on `**User**`
     /// headers only, `activate` on `**User**` or `**Tool**` headers. Lifted
@@ -197,15 +206,19 @@ pub struct TurnMeta {
 
 impl TurnMeta {
     /// The metadata as it appears after the role in a header line — plain
-    /// segments joined by ` | ` (timestamp first, then `compact: <state>`,
-    /// `length_limit_reached: true`, and `content_filtered: true` when set,
-    /// then the remaining `key: value` pairs, and finally `tokens: <n>`
-    /// when set — so it comes after `model`, `thinking`, and `tool_calls`)
-    /// — or `None` when there is none.
+    /// segments joined by ` | ` (timestamp first, then `mode: <name>`,
+    /// `compact: <state>`, `length_limit_reached: true`, and
+    /// `content_filtered: true` when set, then the remaining `key: value`
+    /// pairs, and finally `tokens: <n>` when set — so it comes after
+    /// `model`, `thinking`, and `tool_calls`) — or `None` when there is
+    /// none.
     pub fn render(&self) -> Option<String> {
         let mut parts: Vec<String> = Vec::new();
         if let Some(ts) = &self.timestamp {
             parts.push(ts.clone());
+        }
+        if let Some(m) = &self.mode {
+            parts.push(format!("mode: {m}"));
         }
         if self.compact != CompactState::None {
             parts.push(format!("compact: {}", self.compact));
@@ -299,6 +312,18 @@ where
 /// YAML frontmatter fields. Unknown keys are ignored on parse.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Frontmatter {
+    /// The provider name (a `[providers.<name>]` entry of the layered
+    /// configuration) for the conversation; overrides
+    /// `default_provider` for this file. Names are validated when the
+    /// session is resolved (config.md §8.1), not at parse time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    /// The profile name (a `[profiles.<name>]` entry of the layered
+    /// configuration) for the conversation; overrides `default_profile`
+    /// for this file. Names are validated when the session is resolved
+    /// (config.md §8.1), not at parse time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
     /// The model name to request (e.g. `local-model`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -335,6 +360,8 @@ pub struct Frontmatter {
 impl Default for Frontmatter {
     fn default() -> Self {
         Self {
+            provider: None,
+            profile: None,
             model: None,
             endpoint: None,
             max_output_tokens: None,
@@ -350,7 +377,9 @@ impl Frontmatter {
     /// True when no field is set (tools defaults to enabled and is not
     /// counted).
     pub fn is_empty(&self) -> bool {
-        self.model.is_none()
+        self.provider.is_none()
+            && self.profile.is_none()
+            && self.model.is_none()
             && self.endpoint.is_none()
             && self.max_output_tokens.is_none()
             && self.scope == Scope::Folder
@@ -809,6 +838,33 @@ fn parse_header_line(line: &str, line_no: usize) -> Result<(Role, TurnMeta)> {
         // `v` was validated against the literal set above.
         meta.compact = CompactState::parse(v).unwrap_or_default();
         meta.tags.retain(|(k, _)| k != "compact");
+    }
+    // The `mode` tag names the operational mode the user switched into
+    // (a mode-switch marker, §2.6 of `docs/format.md`). It is only allowed
+    // on **User** headers and must carry a non-empty value (whether the
+    // name is defined under the active profile is checked when the session
+    // is resolved, not at parse time). When present it is lifted out of
+    // the free-form tags into [`TurnMeta::mode`] (rendered right after the
+    // timestamp).
+    for (k, v) in &meta.tags {
+        if k == "mode" {
+            if role != Role::User {
+                return Err(line_error(
+                    line_no,
+                    "'mode' metadata is only allowed on **User** headers",
+                ));
+            }
+            if v.is_empty() {
+                return Err(line_error(
+                    line_no,
+                    "'mode' metadata requires a non-empty value",
+                ));
+            }
+        }
+    }
+    if let Some((_, v)) = meta.tags.iter().find(|(k, _)| k == "mode") {
+        meta.mode = Some(v.clone());
+        meta.tags.retain(|(k, _)| k != "mode");
     }
     // The `length_limit_reached` and `content_filtered` tags are
     // assistant-only switches recording how the response ended (§2.5); each
@@ -1824,6 +1880,12 @@ pub fn to_markdown(conv: &Conversation) -> String {
     if conv.had_frontmatter {
         out.push_str("---\n");
         let mut mapping = serde_yaml::Mapping::new();
+        if let Some(v) = &conv.frontmatter.provider {
+            mapping.insert(key("provider"), serde_yaml::Value::String(v.clone()));
+        }
+        if let Some(v) = &conv.frontmatter.profile {
+            mapping.insert(key("profile"), serde_yaml::Value::String(v.clone()));
+        }
         if let Some(v) = &conv.frontmatter.model {
             mapping.insert(key("model"), serde_yaml::Value::String(v.clone()));
         }
@@ -2008,6 +2070,17 @@ impl Conversation {
             .iter()
             .rfind(|t| t.meta.compact != CompactState::None)
             .is_some_and(|t| t.meta.compact == CompactState::Pending)
+    }
+
+    /// The conversation's current mode: the last `mode: <name>` header tag
+    /// in file order (a mode-switch marker on a `**User**` turn, §2.6 of
+    /// `docs/format.md`), or `None` when no turn carries one (the caller
+    /// then falls back to the active profile's `default_mode`).
+    pub fn last_mode(&self) -> Option<&str> {
+        self.turns
+            .iter()
+            .rfind(|t| t.meta.mode.is_some())
+            .and_then(|t| t.meta.mode.as_deref())
     }
 
     /// The `tokens:` count from the most recent `**Assistant**` turn inside

@@ -239,6 +239,23 @@ pub fn set_system_prompt(messages: &mut Vec<Message>, system_prompt: &str) {
     }
 }
 
+/// Compose the content of a `**User**` turn that carries a mode switch
+/// (§2.6 of `docs/format.md`): the mode's `mode_switch_prompt` (when set
+/// and non-blank) followed by a blank line, then the user's own text; the
+/// user's text alone when no switch prompt applies.
+///
+/// The switch is recorded *inside* the user's message — together with the
+/// `mode: <name>` header tag — rather than in the leading system message or
+/// a separate transition turn, so the outgoing request stays a strict
+/// extension of the previous one and the server's KV-cache prefix remains
+/// warm across mid-conversation mode switches.
+pub fn mode_switch_content(switch_prompt: Option<&str>, user_text: &str) -> String {
+    match switch_prompt.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(prompt) => format!("{prompt}\n\n{user_text}"),
+        None => user_text.to_string(),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Context compaction
 // ---------------------------------------------------------------------------
@@ -262,8 +279,9 @@ line note each; **Current state** — what is done and just verified; \
 /// `compact: pending` for automatic compaction's stage 1 (§5.4 of
 /// `docs/format.md`).
 ///
-/// `custom_prompt` (e.g. `[prompts] compact` from `config.toml`) replaces
-/// [`COMPACT_INSTRUCTION`] when `Some`.
+/// `custom_prompt` (the session's resolved compaction prompt — mode →
+/// profile → provider → top-level `compaction_prompt` in `config.toml`)
+/// replaces [`COMPACT_INSTRUCTION`] when `Some`.
 pub fn compact_request_turn(
     state: parser::CompactState,
     custom_prompt: Option<&str>,
@@ -278,6 +296,7 @@ pub fn compact_request_turn(
         meta: parser::TurnMeta {
             timestamp: Some(parser::now_timestamp()),
             tags: Vec::new(),
+            mode: None,
             compact: state,
             length_limit_reached: false,
             content_filtered: false,

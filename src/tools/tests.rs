@@ -15,56 +15,85 @@ fn config(dir: &Path) -> ToolConfig {
     }
 }
 
-#[test]
-fn tool_config_for_file_uses_profile_reasoning_history() {
-    let dir = TempDir::new().unwrap();
-    let mut profiles = std::collections::HashMap::new();
-    profiles.insert(
-        "p".into(),
-        crate::config::ProfileConfig {
-            reasoning_history: Some(crate::config::ReasoningHistory::None),
-            ..Default::default()
-        },
-    );
-    let app = AppConfig {
-        default_profile: Some("p".into()),
-        profiles,
-        ..Default::default()
-    };
-    let fm = parser::Frontmatter::default();
-    let file = dir.path().join("c.chat.md");
-    let cfg = ToolConfig::for_file(&fm, &file, &app);
-    assert_eq!(cfg.reasoning_history, ReasoningHistory::None);
-
-    // No profile (or no value in it): the default applies.
-    let cfg = ToolConfig::for_file(&fm, &file, &AppConfig::default());
-    assert_eq!(cfg.reasoning_history, ReasoningHistory::ActiveTurn);
+/// A session with only the given provider-tier settings set (everything
+/// else at the built-in defaults).
+fn test_session(
+    max_tool_output_bytes: Option<usize>,
+    reasoning_history: ReasoningHistory,
+    allowed_tools: Option<Vec<String>>,
+) -> Session {
+    Session {
+        provider: None,
+        profile: None,
+        mode: None,
+        endpoint: crate::llm::DEFAULT_ENDPOINT.to_string(),
+        model: crate::config::DEFAULT_MODEL.to_string(),
+        api_key: None,
+        max_output_tokens: None,
+        max_tool_output_bytes,
+        reasoning_history,
+        scope: None,
+        context_limit: None,
+        auto_compact_percent: None,
+        compact_activate_percent: None,
+        system_prompt: None,
+        compaction_prompt: None,
+        mode_switch_prompt: None,
+        allowed_tools,
+        sandbox: SandboxConfig::default(),
+    }
 }
 
 #[test]
-fn tool_config_for_file_uses_profile_max_tool_output_bytes() {
+fn tool_config_for_session_applies_session_settings() {
     let dir = TempDir::new().unwrap();
-    let mut profiles = std::collections::HashMap::new();
-    profiles.insert(
-        "p".into(),
-        crate::config::ProfileConfig {
-            max_tool_output_bytes: Some(123),
-            ..Default::default()
-        },
-    );
-    let app = AppConfig {
-        default_profile: Some("p".into()),
-        profiles,
-        ..Default::default()
-    };
     let fm = parser::Frontmatter::default();
     let file = dir.path().join("c.chat.md");
-    let cfg = ToolConfig::for_file(&fm, &file, &app);
+    let s = test_session(
+        Some(123),
+        ReasoningHistory::None,
+        Some(vec!["read_file".into(), "bash".into()]),
+    );
+    let cfg = ToolConfig::for_session(&fm, &file, &s);
     assert_eq!(cfg.max_tool_output_bytes, 123);
+    assert_eq!(cfg.reasoning_history, ReasoningHistory::None);
+    assert_eq!(
+        cfg.allowed_tools.as_deref(),
+        Some(["read_file".to_string(), "bash".to_string()].as_slice())
+    );
 
-    // No profile (or no value in it): the built-in default applies.
-    let cfg = ToolConfig::for_file(&fm, &file, &AppConfig::default());
+    // An unset cap falls back to the built-in default; an unset allow-list
+    // leaves all built-in tools enabled.
+    let s = Session {
+        max_tool_output_bytes: None,
+        allowed_tools: None,
+        ..s
+    };
+    let cfg = ToolConfig::for_session(&fm, &file, &s);
     assert_eq!(cfg.max_tool_output_bytes, MAX_TOOL_OUTPUT);
+    assert_eq!(cfg.allowed_tools, None);
+}
+
+#[test]
+fn tool_config_for_session_resolves_work_dir_from_scope() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("c.chat.md");
+    let canonical = dir.path().canonicalize().unwrap();
+    let s = test_session(None, ReasoningHistory::ActiveTurn, None);
+
+    // `folder` (the frontmatter default): the file's own directory.
+    let fm = parser::Frontmatter::default();
+    let cfg = ToolConfig::for_session(&fm, &file, &s);
+    assert_eq!(cfg.work_dir, canonical);
+
+    // An explicit `scope: vault` with no project root falls back to the
+    // file's directory.
+    let fm = parser::Frontmatter {
+        scope: parser::Scope::Vault,
+        ..Default::default()
+    };
+    let cfg = ToolConfig::for_session(&fm, &file, &s);
+    assert_eq!(cfg.work_dir, canonical);
 }
 
 // -----------------------------------------------------------------------
@@ -380,6 +409,35 @@ fn tool_schemas_follow_config() {
     assert_eq!(names.last(), Some(&"bash".to_string()));
 
     cfg.enabled = false;
+    assert!(tool_schemas(&cfg).is_empty());
+}
+
+#[test]
+fn tool_schemas_filtered_by_the_session_allow_list() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = config(dir.path());
+
+    // The session's resolved allow-list (mode → profile → provider)
+    // restricts what is advertised to the model; the frontmatter gates
+    // (`network` / `allow_shell`) still apply on top.
+    cfg.allowed_tools = Some(vec!["read_file".into(), "bash".into()]);
+    cfg.allow_shell = true;
+    let names: Vec<String> = tool_schemas(&cfg)
+        .iter()
+        .map(|v| v["function"]["name"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(names, vec!["read_file", "bash"]);
+
+    // A named tool that fails its gate is dropped, not an error.
+    cfg.allowed_tools = Some(vec!["bash".into(), "fetch_url".into()]);
+    let names: Vec<String> = tool_schemas(&cfg)
+        .iter()
+        .map(|v| v["function"]["name"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(names, vec!["bash"]);
+
+    // An empty allow-list advertises nothing.
+    cfg.allowed_tools = Some(vec![]);
     assert!(tool_schemas(&cfg).is_empty());
 }
 

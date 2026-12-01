@@ -1,18 +1,20 @@
 //! chatfile: plain-text LLM conversations as Markdown files, with a TUI and
 //! a sandboxed tool-calling agent.
 //!
-//! Every conversation is a single `.chat.md` file: YAML frontmatter (model,
-//! endpoint, tool settings) followed by turns delimited by `---` boundaries
-//! (`**User**`, `**Assistant**`, `**Tool**`). Because the format is plain
-//! Markdown, conversations are diffable, editable by hand, and portable.
+//! Every conversation is a single `.chat.md` file: YAML frontmatter
+//! (provider, profile, model, endpoint, tool settings) followed by turns
+//! delimited by `---` boundaries (`**User**`, `**Assistant**`, `**Tool**`).
+//! Because the format is plain Markdown, conversations are diffable,
+//! editable by hand, and portable.
 //!
 //! # Modules
 //!
 //! - [`config`] — layered TOML configuration: system
 //!   (`$XDG_CONFIG_DIRS`), user (`$XDG_CONFIG_HOME`), project (the nearest
 //!   `.chatfile/config.toml` ancestor of the conversation file), and
-//!   frontmatter overrides: profiles, sandbox policy, TUI settings, and
-//!   prompt overrides.
+//!   frontmatter overrides: named LLM providers, assistant profiles with
+//!   nested operational modes, sandbox policy, TUI settings, and the
+//!   top-level system/compaction prompt tiers.
 //! - [`parser`] — parse and serialize `.chat.md` files (frontmatter, turns,
 //!   persisted tool results, reasoning blocks).
 //! - [`repo_map`] — repository map (`repo_map`) and symbol-reference lookup

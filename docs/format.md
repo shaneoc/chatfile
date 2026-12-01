@@ -61,6 +61,8 @@ Supported fields (in serialization order):
 
 | Field         | Type   | Default  | Notes                                                                 |
 | ------------- | ------ | -------- | --------------------------------------------------------------------- |
+| `provider`    | string | *(none)* | The conversation's LLM provider name — a `[providers.<name>]` entry of the layered config (config.md §3); beats `default_provider`. Not validated at parse time; the session resolution reports a missing name. |
+| `profile`     | string | *(none)* | The conversation's assistant profile name — a `[profiles.<name>]` entry (config.md §4); beats `default_profile`. Not validated at parse time. |
 | `model`       | string | *(none)* | Model name to request.                                                |
 | `endpoint`    | string | *(none)* | Full `/v1/chat/completions` URL.                                      |
 | `max_output_tokens` | positive integer | *(none)* | Cap on the model's output per response; sent as `max_tokens` in the API request (omitted when unset, leaving the endpoint's default in effect). `0` and non-integers are frontmatter errors (§4.1). |
@@ -92,7 +94,9 @@ serializes as an empty `---\n---\n`.
   even when the preceding section's content is empty.
 - A `**System**` section is **only valid as the first section**. It is
   forbidden mid-conversation because every request must carry exactly one
-  system message, always first: the hierarchical `AGENTS.md` context followed
+  system message, always first: the resolved system prompt (the active
+  profile's `system_prompt`, else the provider's, else the top-level one —
+  config.md §8.3), followed by the hierarchical `AGENTS.md` context, followed
   by this section's content. A second system message elsewhere would be
   rejected or repositioned by model chat templates.
 - A section's **content** is everything between its header line and the next
@@ -166,7 +170,9 @@ Each non-timestamp segment is `key: value`:
 - A key may appear **at most once** per header; a repeated key is a
   header-format error (§4.3). Keys are case-sensitive (`model` and `Model`
   are different keys).
-- Tag order is preserved. Well-known tags: `model` (which model produced the
+- Tag order is preserved. Well-known tags: `mode` (the operational-mode
+  switch marker — `**User**`-only, with a non-empty value naming a mode of
+  the active profile; see below and §2.6), `model` (which model produced the
   turn), `thinking` (assistant-only switch for the collapsible reasoning
   block — see below and §3.4), `tool_calls` (assistant-only count of the
   trailing Tool Call blocks — see below and §3.3), `compact` (the
@@ -240,9 +246,10 @@ The `compact` tag is special (context compaction — see §5):
 - `compact: activate` marks the turn — a user prompt or a tool result — that
   *activates* the nearest preceding `compact: pending` pair: from this turn
   on, requests start their history at that pair (§5.2).
-- It is rendered right after the timestamp (before any other tags) and only
-  when set; parsing lifts it out of the free-form tag list, so its position
-  among the other tags is not significant.
+- It is rendered right after the timestamp (and any `mode:` tag, §2.6),
+  before any other tags, and only when set; parsing lifts it out of the
+  free-form tag list, so its position among the other tags is not
+  significant.
 
 The `length_limit_reached` and `content_filtered` tags are special:
 
@@ -274,6 +281,7 @@ The `length_limit_reached` and `content_filtered` tags are special:
 **User**                                              ← valid (no metadata)
 **System**                                            ← valid (first section only)
 **User** | 2026-11-23 22:42 +00:00                    ← valid (timestamp only)
+**User** | 2026-11-23 22:42 +00:00 | mode: planning   ← valid (mode switch marker, §2.6)
 **User** | model: m1                                  ← valid (tags, no timestamp)
 **Assistant** | 2026-11-23 22:42 +00:00 | model: local-model ← valid (canonical form)
 **Assistant** | model: m1 | thinking: true | tool_calls: 2 ← valid
@@ -304,6 +312,8 @@ The `length_limit_reached` and `content_filtered` tags are special:
 **Assistant** | content_filtered: false               ← INVALID: must be the literal 'true'
 **User** | tokens: 100                                 ← INVALID: 'tokens' is **Assistant**-only
 **Assistant** | tokens: 0                              ← INVALID: must be a positive integer
+**Assistant** | 2026-11-23 22:42 +00:00 | mode: planning ← INVALID: 'mode' is **User**-only
+**User** | mode:                                       ← INVALID: 'mode' requires a non-empty value
 ```
 
 ### 2.5 Finish reasons and their metadata tags
@@ -324,6 +334,58 @@ Only `"length"` suppresses tool execution: a truncated response's calls may
 be missing ids or carry incomplete JSON arguments, so running them would be
 wrong. The reply text that did stream is persisted as-is (with the flag), so
 nothing is lost; the next user turn simply continues the conversation.
+
+### 2.6 The `mode` tag (operational-mode switch marker)
+
+A `**User**` header may carry a `mode: <name>` tag marking the turn as an
+operational-mode **switch** into the named mode (config.md §4). It is the
+format-level mechanism for KV-cache-safe mode switching: the leading system
+message is never rewritten when a mode changes — the switch instead rides on
+the user's next message.
+
+- It is **only allowed on `**User**` headers**; on a `**System**`,
+  `**Assistant**`, or `**Tool**` header it is a header-format error (§4.3).
+- Its value must be **non-empty** (`mode:` with no value is a header-format
+  error, §4.3). The value is the mode name (a key of the active profile's
+  `[profiles.<p>.modes]`, config.md §4.3). The name is **not** validated
+  against any profile at parse time — that check belongs to the session
+  resolution (config.md §10.3), the only layer that knows the active
+  profile.
+- It is lifted out of the free-form tag list on parse (so its position among
+  the other tags is not significant) and rendered **right after the
+  timestamp** — before `compact:` and every other tag — on the header.
+- The **current mode** of the conversation is the **last** `mode: <name>`
+  tag in **file order** (the most recent switch). A file with no tag has no
+  tag mode; the runtime then falls back to the active profile's
+  `default_mode`, or to no mode when there is no active profile
+  (config.md §4.1).
+- **Switching** into a mode is a user action (`/mode <name>` or Shift+Tab in
+  the TUI; config.md §6). The switch is held in memory until the user sends
+  a message: that turn is persisted carrying the `mode: <name>` tag, and —
+  when the target mode sets a `mode_switch_prompt` (config.md §4.3) — that
+  prompt is **prepended inside the user's message body**, separated from the
+  user's own text by a blank line. No separate "transition" turn is inserted
+  and the leading system message is left untouched, so the outgoing request
+  remains a strict extension of the previous one and the server's KV-cache
+  prefix stays warm. A mode with no `mode_switch_prompt` (or a blank one)
+  switches with the tag alone and no prepended text.
+
+Canonical form — a switch into a `planning` mode whose `mode_switch_prompt`
+is `Plan only; do not build.`, sent with the user's text `Do the first
+step.`:
+
+```markdown
+**User** | 2026-11-23 22:42 +00:00 | mode: planning
+
+Plan only; do not build.
+
+Do the first step.
+```
+
+The prepended prompt is part of the persisted content (the runtime writes it
+into the turn's body before saving); the format only records the tag. A
+hand-edited `mode:` tag on a `**User**` header parses and round-trips
+byte-for-byte like any other tag.
 
 ---
 
@@ -671,6 +733,8 @@ content and never triggers them.
 | `line N: 'compact' metadata is only allowed on **User** or **Tool** headers` | A `compact:` tag appears on a `**System**` or `**Assistant**` header (§2.2). | `**Assistant** \| compact: true` |
 | `line N: 'compact: true' and 'compact: pending' are only allowed on **User** headers` | A `**Tool**` header carries `compact: true` or `compact: pending`; on `**Tool**` headers only `compact: activate` is allowed (§2.2). | `**Tool** \| tool: bash \| id: c1 \| compact: true` |
 | `line N: 'compact' metadata must be 'true', 'pending', or 'activate'` | The `compact` tag's value is not exactly one of the lowercase literals `true`, `pending`, `activate` (`false`, `True`, `PENDING`, empty, …). | `**User** \| compact: false` |
+| `line N: 'mode' metadata is only allowed on **User** headers` | A `mode:` tag appears on a `**System**`, `**Assistant**`, or `**Tool**` header (§2.6). | `**Assistant** \| mode: planning` |
+| `line N: 'mode' metadata requires a non-empty value` | The `mode` tag's value is empty (§2.6). | `**User** \| mode:` |
 | `line N: 'length_limit_reached' metadata is only allowed on **Assistant** headers` | A `length_limit_reached:` tag appears on a `**System**`, `**User**`, or `**Tool**` header (§2.2). | `**User** \| length_limit_reached: true` |
 | `line N: 'length_limit_reached' metadata must be the literal value 'true'` | The `length_limit_reached` tag's value is not exactly the lowercase literal `true` (`false`, `True`, empty, …). | `**Assistant** \| length_limit_reached: false` |
 | `line N: 'content_filtered' metadata is only allowed on **Assistant** headers` | A `content_filtered:` tag appears on a `**System**`, `**User**`, or `**Tool**` header (§2.2). | `**Tool** \| content_filtered: true` |
@@ -770,11 +834,12 @@ Every outgoing `/v1/chat/completions` request (`run`, the TUI, and
 
 1. **System first.** If the file's first section is `**System**`, send it as
    the leading `role: "system"` message, unchanged. Callers then replace its
-   content with the hierarchical prompt (the system section plus every
-   `AGENTS.md` from the file's directory up to the project root — the
-    nearest ancestor carrying a `.git` entry or a `.chatfile/config.toml`
-    project config), so the wire
-   message is identical to what pre-compaction requests sent.
+   content with the full leading prompt (config.md §8.3): the resolved system
+   prompt (active profile → provider → top level) plus every `AGENTS.md` from
+   the file's directory up to the project root (the nearest ancestor carrying
+   a `.git` entry or a `.chatfile/config.toml` project config) plus the
+   `**System**` section's content, blank-line-joined — so the wire message is
+   identical to what pre-compaction requests sent.
 2. **Find the boundary.** Take the **last** section whose `compact` value
    is `true` or `activate` — among all sections, *except* a trailing
    unanswered `**User**` turn at the end of the file that does not carry
@@ -851,7 +916,7 @@ the sent messages are windowed.
 
 ### 5.4 Automatic compaction (`context_limit`)
 
-When the active profile sets `context_limit` (a positive integer token count,
+When the active provider sets `context_limit` (a positive integer token count,
 `config.toml`), chatfile compacts automatically instead of waiting for a
 manual `/compact`. Compaction is **two-stage and delayed**, so the history
 is not truncated while the server's KV cache for the full context is still
@@ -864,7 +929,7 @@ warm:
   a mid-tool-loop trigger. Requests ask the endpoint for per-response usage
   (`stream_options: { "include_usage": true }`), and every persisted
   assistant turn that receives a count carries it in its header.
-- Two thresholds (profile keys, each `1..=100`): `auto_compact_percent`
+- Two thresholds (provider keys, each `1..=100`): `auto_compact_percent`
   (default `80`) — stage the compaction when `used_tokens ≥ context_limit ×
   auto_compact_percent / 100`; and `compact_activate_percent` (default
   `92`) — activate it when `used_tokens ≥ context_limit ×

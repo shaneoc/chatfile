@@ -240,17 +240,17 @@ data: [DONE]\n\n";
     .unwrap();
 
     // context_limit 262144 with the default 80% → threshold 209715 < 250000.
-    let mut profiles = std::collections::HashMap::new();
-    profiles.insert(
+    let mut providers = std::collections::HashMap::new();
+    providers.insert(
         "p".into(),
-        config::ProfileConfig {
+        config::ProviderConfig {
             context_limit: Some(262144),
             ..Default::default()
         },
     );
     let config = config::AppConfig {
-        default_profile: Some("p".into()),
-        profiles,
+        default_provider: Some("p".into()),
+        providers,
         ..Default::default()
     };
 

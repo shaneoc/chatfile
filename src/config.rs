@@ -2,7 +2,7 @@
 //!
 //! The effective configuration is the merge of up to four layers, lowest
 //! priority first — a later layer overrides an earlier one at the field and
-//! profile level, and every field of every table is optional, so a partial
+//! name level, and every field of every table is optional, so a partial
 //! layer only overrides the keys it names:
 //!
 //! 1. **System:** `<dir>/chatfile/config.toml` for each directory in
@@ -20,21 +20,44 @@
 //!    entry) — the boundary of the hierarchical `AGENTS.md` walk and of the
 //!    `scope: vault` working directory.
 //! 4. **Frontmatter:** the top-level YAML frontmatter of the `.chat.md`
-//!    file overrides the resolved profile's settings for the session
-//!    (`model`, `endpoint`, `max_output_tokens`; see [`resolve_llm`] and
-//!    [`resolve_max_output_tokens`]).
+//!    file selects the conversation's provider and profile and overrides
+//!    the resolved provider's `model` / `endpoint` / `max_output_tokens`
+//!    for the session (see [`resolve_session`]).
+//!
+//! The three runtime concepts:
+//!
+//! - **Providers** (`[providers.<name>]`): LLM endpoints and models —
+//!   `endpoint`, `model`, `api_key_env`, context-window and compaction
+//!   settings, tool scope and allow-lists. The active provider is the
+//!   frontmatter's `provider:`, falling back to `default_provider`.
+//! - **Profiles** (`[profiles.<name>]`): assistant personas — a base
+//!   `system_prompt`, overridable `tools` and `compaction_prompt`, and
+//!   nested **modes** under `[profiles.<name>.modes.<m>]`. The active
+//!   profile is the frontmatter's `profile:`, falling back to
+//!   `default_profile`.
+//! - **Modes** (`[profiles.<p>.modes.<m>]`): mid-conversation operational
+//!   modes such as `planning` and `building`. The conversation's current
+//!   mode is the last `mode: <name>` header tag in the file (format.md
+//!   §2.6), falling back to the profile's `default_mode`.
+//!
+//! Overridable settings inherit across three tiers, highest first: **mode
+//! → profile → provider**, with a global top-level tier underneath for
+//! `system_prompt` and `compaction_prompt`. `system_prompt` may be set at
+//! the top level, in a provider, or in a profile — but **never** at mode
+//! level (a validation error); `mode_switch_prompt` exists only at mode
+//! level.
 //!
 //! Missing layers are skipped; built-in defaults fill in at the bottom. A
 //! file that exists but is not valid TOML is a hard error with a
 //! descriptive message.
 //!
 //! Resolution precedence for LLM settings: `.chat.md` frontmatter > the
-//! active profile (the `default_profile` entry of `[profiles]`, as merged
-//! from the layers above) > built-in defaults. The per-response
-//! output-token limit resolves as CLI flag > frontmatter > active profile.
-//! No `CHATFILE_*` or `OPENAI_*` environment variables are read; the only
-//! environment access is the active profile's `api_key_env` variable (the
-//! key's value, read at request time so keys never live in config files).
+//! active provider (as merged from the config layers) > built-in defaults.
+//! The per-response output-token limit resolves as CLI flag > frontmatter >
+//! active provider. No `CHATFILE_*` or `OPENAI_*` environment variables are
+//! read; the only environment access is the active provider's `api_key_env`
+//! variable (the key's value, read at request time so keys never live in
+//! config files).
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -166,16 +189,24 @@ fn project_start_dir(file: &Path) -> PathBuf {
 /// file merged on top, lowest priority first.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AppConfig {
-    /// Name of the `[profiles]` entry used as the default LLM profile.
+    /// Name of the `[providers]` entry used as the default provider.
+    pub default_provider: Option<String>,
+    /// Named LLM endpoint/model providers.
+    pub providers: HashMap<String, ProviderConfig>,
+    /// Name of the `[profiles]` entry used as the default assistant profile.
     pub default_profile: Option<String>,
-    /// Named endpoint/model profiles.
+    /// Named assistant profiles (personas with nested modes).
     pub profiles: HashMap<String, ProfileConfig>,
+    /// The global base system prompt (the lowest tier of the system-prompt
+    /// chain; a provider's or profile's `system_prompt` overrides it).
+    pub system_prompt: Option<String>,
+    /// The global compaction prompt (the lowest tier of the compaction
+    /// chain; provider/profile/mode `compaction_prompt` values override it).
+    pub compaction_prompt: Option<String>,
     /// Sandbox policy for the `bash` tool.
     pub sandbox: SandboxConfig,
     /// Terminal UI settings.
     pub tui: TuiConfig,
-    /// Prompt overrides.
-    pub prompts: PromptsConfig,
 }
 
 impl<'de> Deserialize<'de> for AppConfig {
@@ -227,36 +258,37 @@ impl AppConfig {
         Ok(config)
     }
 
-    /// The profile used as the default, or `None` when `default_profile` is
-    /// unset. (A `default_profile` naming a missing profile is rejected by
-    /// [`Self::load_from`] before this is ever called.)
-    pub fn active_profile(&self) -> Option<&ProfileConfig> {
-        self.default_profile
-            .as_deref()
-            .and_then(|name| self.profiles.get(name))
-    }
-
-    /// Resolve the endpoint, model, and API key for a conversation using the
-    /// real process environment for the profile's `api_key_env` variable
-    /// (see [`resolve_llm`] for the precedence rules).
-    pub fn resolve_llm(
+    /// Resolve the session settings for a conversation using the real
+    /// process environment for the provider's `api_key_env` variable (see
+    /// [`resolve_session`] for the selection and inheritance rules).
+    pub fn resolve_session(
         &self,
-        fm_endpoint: Option<&str>,
+        fm_provider: Option<&str>,
+        fm_profile: Option<&str>,
         fm_model: Option<&str>,
-    ) -> (String, String, Option<String>) {
-        resolve_llm(self, fm_endpoint, fm_model, |name| {
-            std::env::var(name).ok().filter(|s| !s.is_empty())
-        })
-    }
-
-    /// Resolve the per-response output-token limit (see
-    /// [`resolve_max_output_tokens`] for the precedence rules).
-    pub fn resolve_max_output_tokens(&self, cli: Option<u32>, fm: Option<u32>) -> Option<u32> {
-        resolve_max_output_tokens(self, cli, fm)
+        fm_endpoint: Option<&str>,
+        mode: Option<&str>,
+    ) -> Result<Session> {
+        resolve_session(
+            self,
+            fm_provider,
+            fm_profile,
+            fm_model,
+            fm_endpoint,
+            mode,
+            |name| std::env::var(name).ok().filter(|s| !s.is_empty()),
+        )
     }
 
     /// Cross-field validation of the merged config.
     fn validate(&self) -> Result<()> {
+        if let Some(name) = &self.default_provider {
+            if !self.providers.contains_key(name) {
+                anyhow::bail!(
+                    "default_provider '{name}' does not match any [providers.{name}] entry"
+                );
+            }
+        }
         if let Some(name) = &self.default_profile {
             if !self.profiles.contains_key(name) {
                 anyhow::bail!(
@@ -264,45 +296,61 @@ impl AppConfig {
                 );
             }
         }
-        for (name, profile) in &self.profiles {
-            if let Some(scope) = &profile.scope {
+        for (name, provider) in &self.providers {
+            if let Some(scope) = &provider.scope {
                 if scope != "folder" && scope != "vault" {
                     anyhow::bail!(
-                        "profiles.{name}.scope must be 'folder' or 'vault', found '{scope}'"
+                        "providers.{name}.scope must be 'folder' or 'vault', found '{scope}'"
                     );
                 }
             }
-            if profile.max_output_tokens == Some(0) {
-                anyhow::bail!("profiles.{name}.max_output_tokens must be a positive integer");
+            if provider.max_output_tokens == Some(0) {
+                anyhow::bail!("providers.{name}.max_output_tokens must be a positive integer");
             }
-            if profile.max_tool_output_bytes == Some(0) {
-                anyhow::bail!("profiles.{name}.max_tool_output_bytes must be a positive integer");
+            if provider.max_tool_output_bytes == Some(0) {
+                anyhow::bail!("providers.{name}.max_tool_output_bytes must be a positive integer");
             }
-            if profile.context_limit == Some(0) {
-                anyhow::bail!("profiles.{name}.context_limit must be a positive integer");
+            if provider.context_limit == Some(0) {
+                anyhow::bail!("providers.{name}.context_limit must be a positive integer");
             }
-            if let Some(percent) = profile.auto_compact_percent {
+            if let Some(percent) = provider.auto_compact_percent {
                 if !(1..=100).contains(&percent) {
                     anyhow::bail!(
-                        "profiles.{name}.auto_compact_percent must be between 1 and 100, found {percent}"
+                        "providers.{name}.auto_compact_percent must be between 1 and 100, found {percent}"
                     );
                 }
             }
-            if let Some(percent) = profile.compact_activate_percent {
+            if let Some(percent) = provider.compact_activate_percent {
                 if !(1..=100).contains(&percent) {
                     anyhow::bail!(
-                        "profiles.{name}.compact_activate_percent must be between 1 and 100, found {percent}"
+                        "providers.{name}.compact_activate_percent must be between 1 and 100, found {percent}"
                     );
                 }
             }
             // Stage 2 must fire strictly after stage 1 (resolved defaults
             // included), so a staged pair can warm up before it activates.
-            let auto = profile.auto_compact_percent.unwrap_or(80);
-            let activate = profile.compact_activate_percent.unwrap_or(92);
+            let auto = provider.auto_compact_percent.unwrap_or(80);
+            let activate = provider.compact_activate_percent.unwrap_or(92);
             if auto >= activate {
                 anyhow::bail!(
-                    "profiles.{name}.auto_compact_percent ({auto}) must be less than compact_activate_percent ({activate})"
+                    "providers.{name}.auto_compact_percent ({auto}) must be less than compact_activate_percent ({activate})"
                 );
+            }
+        }
+        for (name, profile) in &self.profiles {
+            if let Some(mode_name) = &profile.default_mode {
+                if !profile.modes.contains_key(mode_name) {
+                    anyhow::bail!(
+                        "profiles.{name}.default_mode '{mode_name}' does not match any [profiles.{name}.modes.{mode_name}] entry"
+                    );
+                }
+            }
+            for (mode_name, mode) in &profile.modes {
+                if mode.system_prompt.is_some() {
+                    anyhow::bail!(
+                        "profiles.{name}.modes.{mode_name}: 'system_prompt' is not allowed at mode level; set it at the top level of config.toml, in a [providers.<name>] block, or in the [profiles.{name}] block"
+                    );
+                }
             }
         }
         Ok(())
@@ -311,7 +359,7 @@ impl AppConfig {
 
 /// Which persisted assistant reasoning blocks are re-sent to the API as
 /// `reasoning_content` on outgoing requests (the `reasoning_history`
-/// profile key).
+/// provider key).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReasoningHistory {
@@ -325,9 +373,9 @@ pub enum ReasoningHistory {
     None,
 }
 
-/// A named endpoint/model profile under `[profiles.<name>]`.
+/// A named LLM endpoint/model provider under `[providers.<name>]`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProfileConfig {
+pub struct ProviderConfig {
     /// The full `/v1/chat/completions` endpoint URL.
     pub endpoint: Option<String>,
     /// The model name to request.
@@ -347,12 +395,13 @@ pub struct ProfileConfig {
     pub reasoning_history: Option<ReasoningHistory>,
     /// Default tool scope: `"folder"` or `"vault"`.
     pub scope: Option<String>,
-    /// Built-in tools enabled for conversations that use this profile; names
-    /// from `list_files`, `read_file`, `read_pdf`, `write_file`, `edit_file`,
-    /// `search_files`, `repo_map`, `find_references`, `fetch_url`, `bash`
-    /// (`fetch_url` and `bash` still require the conversation frontmatter's
-    /// `network`/`allow_shell`; `read_pdf` shells out to poppler-utils'
-    /// `pdfinfo` and `pdftotext`).
+    /// Built-in tools enabled by this provider (tier 1 of the tool
+    /// allow-list chain; a profile's or mode's `tools` overrides it); names
+    /// from `list_files`, `read_file`, `read_pdf`, `write_file`,
+    /// `edit_file`, `search_files`, `repo_map`, `find_references`,
+    /// `fetch_url`, `bash` (`fetch_url` and `bash` still require the
+    /// conversation frontmatter's `network`/`allow_shell`; `read_pdf` shells
+    /// out to poppler-utils' `pdfinfo` and `pdftotext`).
     pub tools: Option<Vec<String>>,
     /// The model's context window in tokens (a positive integer); when set,
     /// it drives the TUI's context meter and automatic compaction (§5.4 of
@@ -368,6 +417,130 @@ pub struct ProfileConfig {
     /// `None` keeps the built-in default of 92. Must be greater than
     /// `auto_compact_percent`. Only meaningful when `context_limit` is set.
     pub compact_activate_percent: Option<u8>,
+    /// The provider's base system prompt (overrides the top-level
+    /// `system_prompt`; an active profile's `system_prompt` overrides both).
+    pub system_prompt: Option<String>,
+    /// The provider's compaction prompt (overrides the top-level
+    /// `compaction_prompt`; an active profile's or mode's `compaction_prompt`
+    /// overrides it).
+    pub compaction_prompt: Option<String>,
+}
+
+/// A named assistant profile under `[profiles.<name>]`: a persona with a
+/// base system prompt, overridable settings, and nested operational modes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileConfig {
+    /// The profile's persona system prompt (tier 2 of the system-prompt
+    /// chain; overrides the active provider's and the top-level
+    /// `system_prompt`). It leads the conversation's single system message
+    /// (ahead of the hierarchical `AGENTS.md` context and the file's
+    /// `**System**` section).
+    pub system_prompt: Option<String>,
+    /// Name of this profile's default mode: the mode a conversation starts
+    /// in when no `mode: <name>` header tag has been sent yet (must name a
+    /// `modes` entry of this profile).
+    pub default_mode: Option<String>,
+    /// Tool allow-list override (tier 2 of the tool chain; a mode's `tools`
+    /// overrides it, and it overrides the active provider's `tools`).
+    pub tools: Option<Vec<String>>,
+    /// Compaction prompt override (tier 2 of the compaction chain; a mode's
+    /// `compaction_prompt` overrides it, and it overrides the active
+    /// provider's and the top-level `compaction_prompt`).
+    pub compaction_prompt: Option<String>,
+    /// Named operational modes under `[profiles.<name>.modes.<m>]`.
+    pub modes: HashMap<String, ModeConfig>,
+}
+
+/// A named operational mode under `[profiles.<p>.modes.<m>]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModeConfig {
+    /// The text prepended inside the user's message when the conversation
+    /// switches to this mode mid-conversation (the `mode: <name>` header
+    /// tag marks the turn; see format.md §2.6). `None` switches the mode
+    /// without any prepended text.
+    pub mode_switch_prompt: Option<String>,
+    /// Tool allow-list override (tier 3 — the highest tier of the tool
+    /// chain; overrides the profile's and the active provider's `tools`).
+    pub tools: Option<Vec<String>>,
+    /// Compaction prompt override (tier 3 — the highest tier of the
+    /// compaction chain).
+    pub compaction_prompt: Option<String>,
+    /// Validation sentinel: `system_prompt` is **forbidden** at mode level.
+    /// The field is parsed only so that [`AppConfig::validate`] can reject
+    /// the config file with a precise error naming the offending mode; it
+    /// has no runtime effect.
+    pub system_prompt: Option<String>,
+}
+
+/// The fully resolved settings of one conversation session: the active
+/// provider, profile, and mode plus every overridable field after the
+/// 3-tier inheritance (mode → profile → provider, with the top-level tier
+/// underneath) and the frontmatter/provider selection have been applied.
+/// Produced by [`resolve_session`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Session {
+    /// The active provider name (the frontmatter's `provider:` or
+    /// `default_provider`); `None` when neither names one.
+    pub provider: Option<String>,
+    /// The active profile name (the frontmatter's `profile:` or
+    /// `default_profile`); `None` when neither names one.
+    pub profile: Option<String>,
+    /// The active mode name — always one of the active profile's defined
+    /// modes when set (the requested mode, or the profile's
+    /// `default_mode`); `None` when no profile is active or the profile
+    /// defines no modes.
+    pub mode: Option<String>,
+    /// The endpoint URL for the session (frontmatter `endpoint` > the
+    /// active provider's `endpoint` > the built-in llama.cpp default).
+    pub endpoint: String,
+    /// The model name for the session (frontmatter `model` > the active
+    /// provider's `model` > `local-model`).
+    pub model: String,
+    /// The API key (the active provider's `api_key_env` variable, read at
+    /// resolution time); `None` when no key applies.
+    pub api_key: Option<String>,
+    /// The provider-tier output-token cap; the caller applies the CLI
+    /// `--max-output-tokens` flag and the frontmatter's
+    /// `max_output_tokens` on top (CLI > frontmatter > provider).
+    pub max_output_tokens: Option<u32>,
+    /// Hard cap on tool output bytes from the active provider; the caller
+    /// falls back to the built-in 16 KiB default when `None`.
+    pub max_tool_output_bytes: Option<usize>,
+    /// Which assistant turns' persisted reasoning is re-sent as
+    /// `reasoning_content` (the active provider's `reasoning_history`,
+    /// defaulting to [`ReasoningHistory::ActiveTurn`]).
+    pub reasoning_history: ReasoningHistory,
+    /// The default tool scope from the active provider (`"folder"` or
+    /// `"vault"`); the frontmatter's explicit `scope: vault` wins.
+    pub scope: Option<String>,
+    /// The model's context window in tokens (the active provider's
+    /// `context_limit`); `None` disables the context meter and automatic
+    /// compaction.
+    pub context_limit: Option<u64>,
+    /// Percentage of `context_limit` at which to stage an automatic
+    /// compaction (the active provider's `auto_compact_percent`); `None`
+    /// keeps the built-in default of 80.
+    pub auto_compact_percent: Option<u8>,
+    /// Percentage of `context_limit` at which to activate a staged
+    /// compaction (the active provider's `compact_activate_percent`);
+    /// `None` keeps the built-in default of 92.
+    pub compact_activate_percent: Option<u8>,
+    /// The resolved system prompt (profile → provider → top-level
+    /// `system_prompt`); `None` when no tier sets one.
+    pub system_prompt: Option<String>,
+    /// The resolved compaction prompt (mode → profile → provider →
+    /// top-level `compaction_prompt`); `None` when no tier sets one (the
+    /// caller then uses the built-in instruction).
+    pub compaction_prompt: Option<String>,
+    /// The active mode's `mode_switch_prompt` (mode tier only); `None`
+    /// when no mode is active or the mode sets no switch prompt.
+    pub mode_switch_prompt: Option<String>,
+    /// The resolved built-in-tool allow-list (mode → profile → provider);
+    /// `None` means all built-in tools are enabled.
+    pub allowed_tools: Option<Vec<String>>,
+    /// Sandbox policy for the `bash` tool (from `[sandbox]`, with built-in
+    /// defaults).
+    pub sandbox: SandboxConfig,
 }
 
 /// Sandbox policy for the `bash` tool (the `[sandbox]` table).
@@ -459,72 +632,146 @@ impl Default for TuiConfig {
     }
 }
 
-/// Prompt overrides (the `[prompts]` table).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PromptsConfig {
-    /// Override for the `**User** | compact: true` compaction request body
-    /// (defaults to [`crate::llm::COMPACT_INSTRUCTION`]).
-    pub compact: Option<String>,
-}
-
 // ---------------------------------------------------------------------------
-// LLM resolution
+// Session resolution
 // ---------------------------------------------------------------------------
 
-/// Resolve the endpoint, model, and API key for a conversation from the
-/// layered configuration. Precedence, highest first:
+/// Resolve the session settings for a conversation from the layered
+/// configuration.
 ///
-/// 1. `.chat.md` frontmatter (`fm_endpoint`, `fm_model`),
-/// 2. the active profile's `endpoint` / `model` (the profile as merged from
-///    the system, user, and project config layers), and `api_key_env` for
-///    the key,
+/// **Selection**, highest first:
+///
+/// 1. the `.chat.md` frontmatter (`fm_provider`, `fm_profile`, `fm_model`,
+///    `fm_endpoint`) for the provider, profile, model, and endpoint,
+/// 2. `default_provider` / `default_profile` (as merged from the system,
+///    user, and project config layers),
 /// 3. built-in defaults (`http://localhost:9000/v1/chat/completions`,
 ///    `local-model`).
 ///
-/// The API key is read from the environment variable named by the active
-/// profile's `api_key_env` (keys never live in config files); it is `None`
-/// when no profile is active, the profile names no variable, or the
-/// variable is unset or empty. `env` is that environment lookup (injected
-/// so tests stay hermetic).
-pub fn resolve_llm(
+/// The active mode is `mode` (the conversation's current mode — the last
+/// `mode: <name>` header tag in the file for the CLI, or the in-memory
+/// selection in the TUI) when it is defined under the active profile,
+/// falling back to the profile's `default_mode`; a requested mode that the
+/// active profile does not define, or a mode with no active profile, is an
+/// error. The API key is read from the environment variable named by the
+/// active provider's `api_key_env` (keys never live in config files); it is
+/// `None` when no provider is active, the provider names no variable, or
+/// the variable is unset or empty. `env` is that environment lookup
+/// (injected so tests stay hermetic).
+///
+/// **Inheritance**, highest first (see [`Session`]): `system_prompt` —
+/// profile → provider → top level; `compaction_prompt` — mode → profile →
+/// provider → top level; `mode_switch_prompt` — mode only; the tool
+/// allow-list — mode → profile → provider.
+pub fn resolve_session(
     config: &AppConfig,
-    fm_endpoint: Option<&str>,
+    fm_provider: Option<&str>,
+    fm_profile: Option<&str>,
     fm_model: Option<&str>,
+    fm_endpoint: Option<&str>,
+    mode: Option<&str>,
     env: impl Fn(&str) -> Option<String>,
-) -> (String, String, Option<String>) {
-    let profile = config.active_profile();
-    let endpoint = fm_endpoint
+) -> Result<Session> {
+    // Provider selection: frontmatter > default_provider. (A
+    // `default_provider` naming a missing provider is already rejected by
+    // `AppConfig::validate` at load time.)
+    let provider_name = fm_provider
         .map(str::to_string)
-        .or_else(|| profile.and_then(|p| p.endpoint.clone()))
-        .unwrap_or_else(|| crate::llm::DEFAULT_ENDPOINT.to_string());
-    let model = fm_model
-        .map(str::to_string)
-        .or_else(|| profile.and_then(|p| p.model.clone()))
-        .unwrap_or_else(|| DEFAULT_MODEL.to_string());
-    let api_key = profile
-        .and_then(|p| p.api_key_env.as_deref())
-        .and_then(env)
-        .filter(|s| !s.is_empty());
-    (endpoint, model, api_key)
-}
+        .or_else(|| config.default_provider.clone());
+    let provider = provider_name
+        .as_deref()
+        .and_then(|name| config.providers.get(name));
+    if provider_name.is_some() && provider.is_none() {
+        let name = provider_name.as_ref().unwrap();
+        anyhow::bail!(
+            "provider '{name}' does not match any [providers.{name}] entry \
+             (set by the frontmatter's `provider:` or by `default_provider`)"
+        );
+    }
 
-/// Resolve the per-response output-token limit from layered sources.
-/// Precedence, highest first:
-///
-/// 1. the CLI `--max-output-tokens` flag (`cli`),
-/// 2. the `.chat.md` frontmatter's `max_output_tokens` (`fm`),
-/// 3. the active profile's `max_output_tokens`.
-///
-/// Unlike endpoint/model there is no environment-variable layer; `None`
-/// means the field is omitted from the request and the endpoint's default
-/// applies.
-pub fn resolve_max_output_tokens(
-    config: &AppConfig,
-    cli: Option<u32>,
-    fm: Option<u32>,
-) -> Option<u32> {
-    cli.or(fm)
-        .or_else(|| config.active_profile().and_then(|p| p.max_output_tokens))
+    // Profile selection: frontmatter > default_profile.
+    let profile_name = fm_profile
+        .map(str::to_string)
+        .or_else(|| config.default_profile.clone());
+    let profile = profile_name
+        .as_deref()
+        .and_then(|name| config.profiles.get(name));
+    if profile_name.is_some() && profile.is_none() {
+        let name = profile_name.as_ref().unwrap();
+        anyhow::bail!(
+            "profile '{name}' does not match any [profiles.{name}] entry \
+             (set by the frontmatter's `profile:` or by `default_profile`)"
+        );
+    }
+
+    // Mode selection: the requested mode must be defined under the active
+    // profile; without a request, the profile's default mode applies.
+    let profile_name_ref = profile_name.as_deref().unwrap_or("");
+    let mode_name = match (mode, profile) {
+        (Some(m), Some(p)) if p.modes.contains_key(m) => Some(m.to_string()),
+        (Some(m), Some(p)) => {
+            let defined: Vec<&str> = p.modes.keys().map(String::as_str).collect();
+            anyhow::bail!(
+                "mode '{m}' is not defined under [profiles.{profile_name_ref}.modes] \
+                 (defined modes: {})",
+                defined.join(", ")
+            );
+        }
+        (Some(m), None) => {
+            anyhow::bail!(
+                "mode '{m}' requires an active profile (no `default_profile` is set and \
+                 the frontmatter names no `profile:`); modes are defined under \
+                 [profiles.<name>.modes]"
+            );
+        }
+        (None, Some(p)) => p.default_mode.clone(),
+        (None, None) => None,
+    };
+    let mode_config = mode_name
+        .as_deref()
+        .and_then(|m| profile.and_then(|p| p.modes.get(m)));
+
+    Ok(Session {
+        provider: provider_name,
+        profile: profile_name,
+        mode: mode_name,
+        endpoint: fm_endpoint
+            .map(str::to_string)
+            .or_else(|| provider.and_then(|p| p.endpoint.clone()))
+            .unwrap_or_else(|| crate::llm::DEFAULT_ENDPOINT.to_string()),
+        model: fm_model
+            .map(str::to_string)
+            .or_else(|| provider.and_then(|p| p.model.clone()))
+            .unwrap_or_else(|| DEFAULT_MODEL.to_string()),
+        api_key: provider
+            .and_then(|p| p.api_key_env.as_deref())
+            .and_then(env)
+            .filter(|s| !s.is_empty()),
+        max_output_tokens: provider.and_then(|p| p.max_output_tokens),
+        max_tool_output_bytes: provider.and_then(|p| p.max_tool_output_bytes),
+        reasoning_history: provider
+            .and_then(|p| p.reasoning_history)
+            .unwrap_or_default(),
+        scope: provider.and_then(|p| p.scope.clone()),
+        context_limit: provider.and_then(|p| p.context_limit),
+        auto_compact_percent: provider.and_then(|p| p.auto_compact_percent),
+        compact_activate_percent: provider.and_then(|p| p.compact_activate_percent),
+        system_prompt: profile
+            .and_then(|p| p.system_prompt.clone())
+            .or_else(|| provider.and_then(|p| p.system_prompt.clone()))
+            .or_else(|| config.system_prompt.clone()),
+        compaction_prompt: mode_config
+            .and_then(|m| m.compaction_prompt.clone())
+            .or_else(|| profile.and_then(|p| p.compaction_prompt.clone()))
+            .or_else(|| provider.and_then(|p| p.compaction_prompt.clone()))
+            .or_else(|| config.compaction_prompt.clone()),
+        mode_switch_prompt: mode_config.and_then(|m| m.mode_switch_prompt.clone()),
+        allowed_tools: mode_config
+            .and_then(|m| m.tools.clone())
+            .or_else(|| profile.and_then(|p| p.tools.clone()))
+            .or_else(|| provider.and_then(|p| p.tools.clone())),
+        sandbox: config.sandbox.clone(),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -536,15 +783,25 @@ pub fn resolve_max_output_tokens(
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct FileOverrides {
+    default_provider: Option<String>,
+    providers: HashMap<String, ProviderOverrides>,
     default_profile: Option<String>,
     profiles: HashMap<String, ProfileOverrides>,
+    system_prompt: Option<String>,
+    compaction_prompt: Option<String>,
     sandbox: SandboxOverrides,
     tui: TuiOverrides,
-    prompts: PromptsOverrides,
 }
 
 impl FileOverrides {
     fn apply(self, config: &mut AppConfig) {
+        if let Some(name) = self.default_provider {
+            config.default_provider = Some(name);
+        }
+        for (name, overrides) in self.providers {
+            let entry = config.providers.entry(name).or_default();
+            overrides.apply(entry);
+        }
         if let Some(name) = self.default_profile {
             config.default_profile = Some(name);
         }
@@ -552,16 +809,21 @@ impl FileOverrides {
             let entry = config.profiles.entry(name).or_default();
             overrides.apply(entry);
         }
+        if let Some(v) = self.system_prompt {
+            config.system_prompt = Some(v);
+        }
+        if let Some(v) = self.compaction_prompt {
+            config.compaction_prompt = Some(v);
+        }
         self.sandbox.apply(&mut config.sandbox);
         self.tui.apply(&mut config.tui);
-        self.prompts.apply(&mut config.prompts);
     }
 }
 
-/// Wire format of one `[profiles.<name>]` table.
+/// Wire format of one `[providers.<name>]` table.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-struct ProfileOverrides {
+struct ProviderOverrides {
     endpoint: Option<String>,
     model: Option<String>,
     api_key_env: Option<String>,
@@ -573,42 +835,111 @@ struct ProfileOverrides {
     context_limit: Option<u64>,
     auto_compact_percent: Option<u8>,
     compact_activate_percent: Option<u8>,
+    system_prompt: Option<String>,
+    compaction_prompt: Option<String>,
+}
+
+impl ProviderOverrides {
+    fn apply(self, provider: &mut ProviderConfig) {
+        if let Some(v) = self.endpoint {
+            provider.endpoint = Some(v);
+        }
+        if let Some(v) = self.model {
+            provider.model = Some(v);
+        }
+        if let Some(v) = self.api_key_env {
+            provider.api_key_env = Some(v);
+        }
+        if let Some(v) = self.max_output_tokens {
+            provider.max_output_tokens = Some(v);
+        }
+        if let Some(v) = self.max_tool_output_bytes {
+            provider.max_tool_output_bytes = Some(v);
+        }
+        if let Some(v) = self.reasoning_history {
+            provider.reasoning_history = Some(v);
+        }
+        if let Some(v) = self.scope {
+            provider.scope = Some(v);
+        }
+        if let Some(v) = self.tools {
+            provider.tools = Some(v);
+        }
+        if let Some(v) = self.context_limit {
+            provider.context_limit = Some(v);
+        }
+        if let Some(v) = self.auto_compact_percent {
+            provider.auto_compact_percent = Some(v);
+        }
+        if let Some(v) = self.compact_activate_percent {
+            provider.compact_activate_percent = Some(v);
+        }
+        if let Some(v) = self.system_prompt {
+            provider.system_prompt = Some(v);
+        }
+        if let Some(v) = self.compaction_prompt {
+            provider.compaction_prompt = Some(v);
+        }
+    }
+}
+
+/// Wire format of one `[profiles.<name>]` table.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ProfileOverrides {
+    system_prompt: Option<String>,
+    default_mode: Option<String>,
+    tools: Option<Vec<String>>,
+    compaction_prompt: Option<String>,
+    modes: HashMap<String, ModeOverrides>,
 }
 
 impl ProfileOverrides {
     fn apply(self, profile: &mut ProfileConfig) {
-        if let Some(v) = self.endpoint {
-            profile.endpoint = Some(v);
+        if let Some(v) = self.system_prompt {
+            profile.system_prompt = Some(v);
         }
-        if let Some(v) = self.model {
-            profile.model = Some(v);
-        }
-        if let Some(v) = self.api_key_env {
-            profile.api_key_env = Some(v);
-        }
-        if let Some(v) = self.max_output_tokens {
-            profile.max_output_tokens = Some(v);
-        }
-        if let Some(v) = self.max_tool_output_bytes {
-            profile.max_tool_output_bytes = Some(v);
-        }
-        if let Some(v) = self.reasoning_history {
-            profile.reasoning_history = Some(v);
-        }
-        if let Some(v) = self.scope {
-            profile.scope = Some(v);
+        if let Some(v) = self.default_mode {
+            profile.default_mode = Some(v);
         }
         if let Some(v) = self.tools {
             profile.tools = Some(v);
         }
-        if let Some(v) = self.context_limit {
-            profile.context_limit = Some(v);
+        if let Some(v) = self.compaction_prompt {
+            profile.compaction_prompt = Some(v);
         }
-        if let Some(v) = self.auto_compact_percent {
-            profile.auto_compact_percent = Some(v);
+        for (name, overrides) in self.modes {
+            let entry = profile.modes.entry(name).or_default();
+            overrides.apply(entry);
         }
-        if let Some(v) = self.compact_activate_percent {
-            profile.compact_activate_percent = Some(v);
+    }
+}
+
+/// Wire format of one `[profiles.<p>.modes.<m>]` table. `system_prompt` is
+/// parsed (into the sentinel field of [`ModeConfig`]) only so validation
+/// can reject it with a precise error.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ModeOverrides {
+    mode_switch_prompt: Option<String>,
+    tools: Option<Vec<String>>,
+    compaction_prompt: Option<String>,
+    system_prompt: Option<String>,
+}
+
+impl ModeOverrides {
+    fn apply(self, mode: &mut ModeConfig) {
+        if let Some(v) = self.mode_switch_prompt {
+            mode.mode_switch_prompt = Some(v);
+        }
+        if let Some(v) = self.tools {
+            mode.tools = Some(v);
+        }
+        if let Some(v) = self.compaction_prompt {
+            mode.compaction_prompt = Some(v);
+        }
+        if let Some(v) = self.system_prompt {
+            mode.system_prompt = Some(v);
         }
     }
 }
@@ -667,21 +998,6 @@ impl TuiOverrides {
     fn apply(self, config: &mut TuiConfig) {
         if let Some(v) = self.mouse {
             config.mouse = v;
-        }
-    }
-}
-
-/// Wire format of the `[prompts]` table.
-#[derive(Debug, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct PromptsOverrides {
-    compact: Option<String>,
-}
-
-impl PromptsOverrides {
-    fn apply(self, config: &mut PromptsConfig) {
-        if let Some(v) = self.compact {
-            config.compact = Some(v);
         }
     }
 }

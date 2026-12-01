@@ -60,12 +60,25 @@ pub fn collect_agents_context(start_dir: &Path) -> String {
         .join("\n\n")
 }
 
-/// Build the full system prompt for a conversation file: hierarchical
-/// `AGENTS.md` context followed by the file's `**System**` section content
-/// (when present). This is the single system message sent as the first
-/// message of every request.
-pub fn build_system_prompt(md_file: &Path, system_section: Option<&str>) -> String {
+/// Build the full system prompt for a conversation file: the active
+/// profile's `system_prompt` (the persona base prompt, when set), then the
+/// hierarchical `AGENTS.md` context, then the file's `**System**` section
+/// content (when present) — each part joined by a blank line. This is the
+/// single system message sent as the first message of every request; it is
+/// independent of the conversation's current mode, so mid-conversation mode
+/// switches never rewrite it (keeping the server's KV-cache prefix warm).
+pub fn build_system_prompt(
+    md_file: &Path,
+    profile_system_prompt: Option<&str>,
+    system_section: Option<&str>,
+) -> String {
     let mut parts: Vec<String> = Vec::new();
+    if let Some(sp) = profile_system_prompt
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(sp.to_string());
+    }
     if let Some(dir) = md_file.parent() {
         let ctx = collect_agents_context(dir);
         if !ctx.is_empty() {

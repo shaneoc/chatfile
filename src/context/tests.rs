@@ -135,12 +135,33 @@ fn build_system_prompt_combines_context_and_system_section() {
     let md = dir.join("conv.md");
     fs::write(&md, "").unwrap();
 
-    assert_eq!(build_system_prompt(&md, None), "Vault rules.");
+    assert_eq!(build_system_prompt(&md, None, None), "Vault rules.");
     assert_eq!(
-        build_system_prompt(&md, Some("Be terse.")),
+        build_system_prompt(&md, None, Some("Be terse.")),
         "Vault rules.\n\nBe terse."
     );
-    assert_eq!(build_system_prompt(&md, Some("  ")), "Vault rules.");
+    assert_eq!(build_system_prompt(&md, None, Some("  ")), "Vault rules.");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn build_system_prompt_puts_the_profile_prompt_first() {
+    let dir = tempdir("sysprompt2");
+    write(&dir.join(AGENTS_FILE), "Vault rules.");
+    write_project_config(&dir);
+    let md = dir.join("conv.md");
+    fs::write(&md, "").unwrap();
+
+    assert_eq!(
+        build_system_prompt(&md, Some("You are a scout."), Some("Be terse.")),
+        "You are a scout.\n\nVault rules.\n\nBe terse."
+    );
+    // A blank profile prompt contributes nothing.
+    assert_eq!(
+        build_system_prompt(&md, Some("   "), Some("Be terse.")),
+        "Vault rules.\n\nBe terse."
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

@@ -3,16 +3,30 @@
 //! Layout: a scrollable conversation history on top (distinct styling per
 //! role, with timestamps), a multi-line input box below it (`Enter` sends,
 //! `Alt+Enter`/`Ctrl+J` insert a newline), and a thin status bar showing the
-//! filename, active model, and keybinding hints.
+//! filename, active model, provider, profile, and mode, plus keybinding
+//! hints.
 //!
 //! Streaming runs on a background tokio task feeding a `tokio::sync::mpsc`
 //! channel, so the UI stays responsive while a reply arrives: `Ctrl+C`
 //! cancels an active stream, and `PageUp`/`PageDown` (or `Ctrl+U`/`Ctrl+D`,
 //! or the mouse wheel when `[tui] mouse` is enabled) scroll the history at
-//! any time. Typing `/compact` and pressing Enter
-//! appends a `**User** | compact: true` request turn and streams the
-//! model's handoff summary as the next `**Assistant**` turn (context
-//! compaction, §5 of `docs/format.md`).
+//! any time. Slash commands (typed in the input box, Enter to run):
+//!
+//! - `/compact` appends a `**User** | compact: true` request turn and
+//!   streams the model's handoff summary as the next `**Assistant**` turn
+//!   (context compaction, §5 of `docs/format.md`).
+//! - `/provider [name]`, `/profile [name]` switch the conversation's
+//!   provider or profile (bare command lists the available names); the
+//!   choice is written to the file's YAML frontmatter in place, so it
+//!   survives reopening the file.
+//! - `/mode [name]` switches the conversation's operational mode (bare
+//!   command lists the active profile's modes). `Shift+Tab` cycles the
+//!   modes starting at the profile's `default_mode`. A mode switch is kept
+//!   in memory until the user sends their own message: that message is
+//!   then persisted with a `mode: <name>` header tag and the mode's
+//!   `mode_switch_prompt` (when set) prepended inside it, so the leading
+//!   system message — and the server's KV-cache prefix — are never
+//!   rewritten (§2.6 of `docs/format.md`).
 
 use std::path::PathBuf;
 
@@ -79,40 +93,62 @@ enum StreamEvent {
 }
 
 /// Decoupled TUI application: UI state plus pure event handling and
-/// rendering. No I/O or async inside [`App::handle_key`] or [`App::draw`];
-/// side effects are queued in `pending_send` / `cancel_requested` / `quit`
-/// for the event loop to execute.
+/// rendering. No I/O or async inside [`App::handle_key`], the slash-command
+/// handlers, or [`App::draw`]; side effects are queued in `pending_send`,
+/// `pending_compact`, `pending_provider`, `pending_profile`,
+/// `cancel_requested`, or `quit` for the event loop to execute.
 pub struct App {
     /// Path of the conversation file being edited.
     pub path: PathBuf,
     /// Parsed conversation (kept in sync with the file).
     pub conv: parser::Conversation,
+    /// The merged layered configuration (providers, profiles, modes,
+    /// sandbox policy, …) for this conversation file.
+    pub app_config: config::AppConfig,
+    /// The active provider name (the frontmatter's `provider:` or
+    /// `default_provider`); `None` when neither names one.
+    pub provider: Option<String>,
+    /// The active profile name (the frontmatter's `profile:` or
+    /// `default_profile`); `None` when neither names one.
+    pub profile: Option<String>,
+    /// The active operational mode: one of the active profile's defined
+    /// modes (the file's last `mode:` header tag, the profile's
+    /// `default_mode`, or a mid-conversation switch); `None` when no
+    /// profile is active or the profile defines no modes.
+    pub mode: Option<String>,
+    /// The active mode's `mode_switch_prompt` (mode tier only); `None` when
+    /// no mode is active or the mode sets no switch prompt. Prepended inside
+    /// the next user message when the switch has not been persisted yet
+    /// (see [`App::mode_pending`]).
+    pub mode_switch_prompt: Option<String>,
     /// Model name shown in the status bar and written to turn metadata.
     pub model: String,
     /// Endpoint used for streaming.
     pub endpoint: String,
     /// API key, when configured via the environment.
     pub api_key: Option<String>,
+    /// The `--max-output-tokens` CLI flag value for this invocation.
+    pub cli_max_output_tokens: Option<u32>,
     /// Per-response output-token limit (CLI `--max-output-tokens` >
-    /// frontmatter `max_output_tokens` > active profile), sent as
+    /// frontmatter `max_output_tokens` > active provider), sent as
     /// `max_tokens` on every request; `None` omits the field.
     pub max_output_tokens: Option<u32>,
     /// Tool configuration for this conversation (frontmatter over the
-    /// active profile from config.toml).
+    /// resolved session from config.toml).
     pub tool_config: tools::ToolConfig,
-    /// Custom compaction prompt from `[prompts] compact` in config.toml,
-    /// when set.
+    /// The resolved compaction prompt (mode → profile → provider →
+    /// top-level `compaction_prompt` in config.toml), when set.
     pub compact_prompt: Option<String>,
-    /// The model's context window in tokens (the active profile's
+    /// The model's context window in tokens (the active provider's
     /// `context_limit`); `None` disables the limit part of the context
     /// meter and automatic compaction (§5.4 of `docs/format.md`).
     pub context_limit: Option<u64>,
     /// Percentage of `context_limit` at which to stage an automatic
-    /// compaction, stage 1 (the active profile's `auto_compact_percent`);
+    /// compaction, stage 1 (the active provider's `auto_compact_percent`);
     /// `None` keeps the default of 80.
     pub auto_compact_percent: Option<u8>,
     /// Percentage of `context_limit` at which to activate a staged
-    /// automatic compaction, stage 2 (the active profile's
+    /// automatic compaction, stage 2 (the active provider's
     /// `compact_activate_percent`); `None` keeps the default of 92.
     pub compact_activate_percent: Option<u8>,
     /// The context size in tokens shown by the status-bar meter: seeded
@@ -147,6 +183,14 @@ pub struct App {
     /// to run (persists the `compact: true` request turn, then streams the
     /// handoff summary).
     pub pending_compact: bool,
+    /// A `/provider <name>` command queued by [`App::handle_key`] for the
+    /// event loop (rewrites the frontmatter in place, then re-resolves the
+    /// session).
+    pub pending_provider: Option<String>,
+    /// A `/profile <name>` command queued by [`App::handle_key`] for the
+    /// event loop (rewrites the frontmatter in place, re-validates the
+    /// active mode, then re-resolves the session).
+    pub pending_profile: Option<String>,
     /// True while a `/compact` summary is streaming; the reply is persisted
     /// as an `**Assistant**` turn when the stream ends.
     pub compacting: bool,
@@ -163,13 +207,12 @@ pub struct App {
 }
 
 impl App {
-    /// Load a conversation file and prepare an app for it. The endpoint,
-    /// model, and API key are resolved from the frontmatter, the
-    /// environment, and the active profile (see
-    /// [`config::AppConfig::resolve_llm`]); the output-token limit from the
-    /// CLI flag, the frontmatter, and the active profile (see
-    /// [`config::AppConfig::resolve_max_output_tokens`]); the tool
-    /// configuration and the compaction prompt come from the config.
+    /// Load a conversation file and prepare an app for it. The session —
+    /// the active provider, profile, and mode plus the endpoint, model, API
+    /// key, tool configuration, and compaction prompt — is resolved from
+    /// the frontmatter, the file's last `mode:` header tag, and the layered
+    /// configuration (see [`config::resolve_session`]); the output-token
+    /// limit from the CLI flag, the frontmatter, and the active provider.
     pub fn load(
         path: PathBuf,
         cli_max_output_tokens: Option<u32>,
@@ -179,30 +222,41 @@ impl App {
             .with_context(|| format!("failed to read {}", path.display()))?;
         let conv =
             parser::parse(&raw).with_context(|| format!("failed to parse {}", path.display()))?;
-        let (endpoint, model, api_key) = app_config.resolve_llm(
-            conv.frontmatter.endpoint.as_deref(),
+        // The conversation's current mode is the last `mode:` header tag in
+        // the file; when none has been sent, the session falls back to the
+        // active profile's `default_mode` (or to no mode).
+        let session = app_config.resolve_session(
+            conv.frontmatter.provider.as_deref(),
+            conv.frontmatter.profile.as_deref(),
             conv.frontmatter.model.as_deref(),
-        );
-        let max_output_tokens = app_config
-            .resolve_max_output_tokens(cli_max_output_tokens, conv.frontmatter.max_output_tokens);
-        let tool_config = tools::ToolConfig::for_file(&conv.frontmatter, &path, app_config);
-        let compact_prompt = app_config.prompts.compact.clone();
-        let profile = app_config.active_profile();
+            conv.frontmatter.endpoint.as_deref(),
+            conv.last_mode(),
+        )?;
+        let max_output_tokens = cli_max_output_tokens
+            .or(conv.frontmatter.max_output_tokens)
+            .or(session.max_output_tokens);
+        let tool_config = tools::ToolConfig::for_session(&conv.frontmatter, &path, &session);
         // Seed the context meter from the persisted `tokens:` count of the
         // most recent assistant turn in the window.
         let context_used = conv.last_assistant_tokens_in_window();
         Ok(Self {
             path,
             conv,
-            endpoint,
-            model,
-            api_key,
+            app_config: app_config.clone(),
+            provider: session.provider.clone(),
+            profile: session.profile.clone(),
+            mode: session.mode.clone(),
+            mode_switch_prompt: session.mode_switch_prompt.clone(),
+            model: session.model.clone(),
+            endpoint: session.endpoint.clone(),
+            api_key: session.api_key.clone(),
+            cli_max_output_tokens,
             max_output_tokens,
             tool_config,
-            compact_prompt,
-            context_limit: profile.and_then(|p| p.context_limit),
-            auto_compact_percent: profile.and_then(|p| p.auto_compact_percent),
-            compact_activate_percent: profile.and_then(|p| p.compact_activate_percent),
+            compact_prompt: session.compaction_prompt.clone(),
+            context_limit: session.context_limit,
+            auto_compact_percent: session.auto_compact_percent,
+            compact_activate_percent: session.compact_activate_percent,
             context_used,
             last_usage: None,
             input: String::new(),
@@ -215,12 +269,118 @@ impl App {
             got_reply: false,
             pending_send: None,
             pending_compact: false,
+            pending_provider: None,
+            pending_profile: None,
             compacting: false,
             cancel_requested: false,
             quit: false,
             last_finish: None,
             status: String::new(),
         })
+    }
+
+    /// Re-resolve the session from the current frontmatter, active profile,
+    /// and in-memory mode, refreshing every session-derived field (endpoint,
+    /// model, API key, output-token limit, tool configuration, compaction
+    /// prompt, and the active mode's switch prompt and thresholds). Pure: no
+    /// I/O, so it is safe from [`App::handle_key`].
+    pub fn apply_session(&mut self) -> Result<()> {
+        let session = self.app_config.resolve_session(
+            self.conv.frontmatter.provider.as_deref(),
+            self.conv.frontmatter.profile.as_deref(),
+            self.conv.frontmatter.model.as_deref(),
+            self.conv.frontmatter.endpoint.as_deref(),
+            self.mode.as_deref(),
+        )?;
+        self.provider = session.provider.clone();
+        self.profile = session.profile.clone();
+        self.mode = session.mode.clone();
+        self.mode_switch_prompt = session.mode_switch_prompt.clone();
+        self.model = session.model.clone();
+        self.endpoint = session.endpoint.clone();
+        self.api_key = session.api_key.clone();
+        self.max_output_tokens = self
+            .cli_max_output_tokens
+            .or(self.conv.frontmatter.max_output_tokens)
+            .or(session.max_output_tokens);
+        self.tool_config =
+            tools::ToolConfig::for_session(&self.conv.frontmatter, &self.path, &session);
+        self.compact_prompt = session.compaction_prompt.clone();
+        self.context_limit = session.context_limit;
+        self.auto_compact_percent = session.auto_compact_percent;
+        self.compact_activate_percent = session.compact_activate_percent;
+        Ok(())
+    }
+
+    /// True when the active mode differs from the file's last `mode:` header
+    /// tag: the user's next message carries the switch marker — the
+    /// `mode: <name>` header tag and, when set, the mode's
+    /// `mode_switch_prompt` prepended inside the text — so the switch is
+    /// persisted without rewriting the leading system message (the
+    /// KV-cache-safe switch; §2.6 of `docs/format.md`).
+    pub fn mode_pending(&self) -> bool {
+        self.mode.as_deref() != self.conv.last_mode()
+    }
+
+    /// The active profile's persona system prompt (the leading tier of the
+    /// session's system message), or `None` when no profile is active or
+    /// the profile sets no `system_prompt`.
+    pub fn profile_system_prompt(&self) -> Option<&str> {
+        self.profile.as_deref().and_then(|p| {
+            self.app_config
+                .profiles
+                .get(p)
+                .and_then(|pr| pr.system_prompt.as_deref())
+        })
+    }
+
+    /// Re-read the file, apply `f` to its frontmatter, and write the whole
+    /// file back (the parse/serialize round trip is lossless by spec).
+    /// Replaces the in-memory conversation with the re-parsed file.
+    fn write_frontmatter(&mut self, f: impl FnOnce(&mut parser::Frontmatter)) -> Result<()> {
+        let raw = std::fs::read_to_string(&self.path)
+            .with_context(|| format!("failed to read {}", self.path.display()))?;
+        let mut conv = parser::parse(&raw)
+            .with_context(|| format!("failed to parse {}", self.path.display()))?;
+        f(&mut conv.frontmatter);
+        // The frontmatter block is (re)created when the switch left
+        // non-default fields on a file that previously had none.
+        if !conv.frontmatter.is_empty() {
+            conv.had_frontmatter = true;
+        }
+        let markdown = parser::to_markdown(&conv);
+        std::fs::write(&self.path, markdown)
+            .with_context(|| format!("failed to write {}", self.path.display()))?;
+        self.conv = conv;
+        Ok(())
+    }
+
+    /// A `/provider <name>` switch: rewrite the file's frontmatter in place
+    /// (so the choice survives reopening the file), then re-resolve the
+    /// session. The mode is untouched by a provider switch.
+    fn switch_provider(&mut self, name: &str) -> Result<()> {
+        self.write_frontmatter(|fm| fm.provider = Some(name.to_string()))?;
+        self.apply_session()?;
+        Ok(())
+    }
+
+    /// A `/profile <name>` switch: rewrite the file's frontmatter in place,
+    /// then re-resolve the session. When the active mode is not defined
+    /// under the new profile, it falls back to the new profile's
+    /// `default_mode` (or no mode); because the file's last `mode:` tag then
+    /// differs from the active mode, the fallback rides on the user's next
+    /// message like any other switch.
+    fn switch_profile(&mut self, name: &str) -> Result<()> {
+        self.write_frontmatter(|fm| fm.profile = Some(name.to_string()))?;
+        if let (Some(current), Some(profile)) =
+            (self.mode.clone(), self.app_config.profiles.get(name))
+        {
+            if !profile.modes.contains_key(&current) {
+                self.mode = profile.default_mode.clone();
+            }
+        }
+        self.apply_session()?;
+        Ok(())
     }
 
     /// Scroll up by one step, unpinning from the bottom.
@@ -322,17 +482,13 @@ impl App {
             // Newline: Alt+Enter or Ctrl+J.
             (KeyCode::Enter, m) if m.contains(KeyModifiers::ALT) => self.insert_str("\n"),
             (KeyCode::Char('j'), KeyModifiers::CONTROL) => self.insert_str("\n"),
-            // Plain Enter sends the input (or runs `/compact`).
+            // Plain Enter sends the input or runs a slash command
+            // (`/compact`, `/provider [name]`, `/profile [name]`,
+            // `/mode [name]`).
             (KeyCode::Enter, m) if m.is_empty() => {
                 let text = self.input.trim().to_string();
                 if !text.is_empty() {
-                    if text == "/compact" {
-                        self.pending_compact = true;
-                        self.status = "compacting…".into();
-                    } else {
-                        self.pending_send = Some(text);
-                        self.status = "sending…".into();
-                    }
+                    self.run_input(&text);
                     self.input.clear();
                     self.cursor = 0;
                     self.scroll = 0;
@@ -344,6 +500,9 @@ impl App {
             (KeyCode::Right, _) => self.cursor_right(),
             (KeyCode::Home, _) => self.cursor = 0,
             (KeyCode::End, _) => self.cursor = self.input.len(),
+            // Shift+Tab cycles the active profile's modes; plain Tab
+            // indents.
+            (KeyCode::Tab, KeyModifiers::SHIFT) => self.cycle_mode(),
             (KeyCode::Tab, _) => self.insert_str("    "),
             (KeyCode::Char(c), m) if !m.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
                 let mut s = String::new();
@@ -352,6 +511,203 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    /// Run the text just submitted: send it as a user message, or — when it
+    /// is a slash command — dispatch it (`/compact`, `/provider [name]`,
+    /// `/profile [name]`, `/mode [name]`). Pure: file writes are queued in
+    /// `pending_*` for the event loop.
+    fn run_input(&mut self, text: &str) {
+        if text == "/compact" {
+            self.pending_compact = true;
+            self.status = "compacting…".into();
+            return;
+        }
+        let Some(rest) = text.strip_prefix('/') else {
+            self.pending_send = Some(text.to_string());
+            self.status = "sending…".into();
+            return;
+        };
+        let mut parts = rest.splitn(2, ' ');
+        let cmd = parts.next().unwrap_or("");
+        let arg = parts.next();
+        match cmd {
+            "provider" => self.cmd_provider(arg),
+            "profile" => self.cmd_profile(arg),
+            "mode" => self.cmd_mode(arg),
+            other => {
+                self.status = format!(
+                    "unknown command /{other} (available: /compact, /provider, /profile, /mode)"
+                );
+            }
+        }
+    }
+
+    /// The status-bar text listing the named `kind`s (`providers: a, b`, or
+    /// a "none configured" note).
+    fn list_names(kind: &str, names: Vec<String>) -> String {
+        if names.is_empty() {
+            format!("no {kind}s configured (set [{kind}s.<name>] in config.toml)")
+        } else {
+            format!("{kind}s: {}", names.join(", "))
+        }
+    }
+
+    /// `/provider [name]`: bare lists the configured providers; with a valid
+    /// argument, queues the switch for the event loop (which rewrites the
+    /// file's frontmatter in place and re-resolves the session).
+    fn cmd_provider(&mut self, arg: Option<&str>) {
+        let mut names: Vec<String> = self.app_config.providers.keys().cloned().collect();
+        names.sort();
+        match arg {
+            None => self.status = Self::list_names("provider", names),
+            Some(name) => {
+                if !self.app_config.providers.contains_key(name) {
+                    self.status = format!(
+                        "unknown provider '{name}' ({})",
+                        Self::list_names("provider", names)
+                    );
+                    return;
+                }
+                self.pending_provider = Some(name.to_string());
+                self.status = format!("switching provider to {name}…");
+            }
+        }
+    }
+
+    /// `/profile [name]`: bare lists the configured profiles; with a valid
+    /// argument, queues the switch for the event loop (which rewrites the
+    /// file's frontmatter in place, re-validates the active mode, and
+    /// re-resolves the session).
+    fn cmd_profile(&mut self, arg: Option<&str>) {
+        let mut names: Vec<String> = self.app_config.profiles.keys().cloned().collect();
+        names.sort();
+        match arg {
+            None => self.status = Self::list_names("profile", names),
+            Some(name) => {
+                if !self.app_config.profiles.contains_key(name) {
+                    self.status = format!(
+                        "unknown profile '{name}' ({})",
+                        Self::list_names("profile", names)
+                    );
+                    return;
+                }
+                self.pending_profile = Some(name.to_string());
+                self.status = format!("switching profile to {name}…");
+            }
+        }
+    }
+
+    /// `/mode [name]`: bare lists the active profile's modes; with a valid
+    /// argument, switches to that mode in memory and re-resolves the
+    /// session. The switch is not persisted yet — it rides on the user's
+    /// next message as the `mode: <name>` header tag with the mode's
+    /// `mode_switch_prompt` (when set) prepended inside the text (§2.6 of
+    /// `docs/format.md`).
+    fn cmd_mode(&mut self, arg: Option<&str>) {
+        let profile_name = self.profile.clone();
+        let profile = profile_name
+            .as_deref()
+            .and_then(|p| self.app_config.profiles.get(p));
+        match arg {
+            None => {
+                let Some(profile) = profile else {
+                    self.status = "no active profile (set one with /profile)".into();
+                    return;
+                };
+                let mut names: Vec<String> = profile.modes.keys().cloned().collect();
+                names.sort();
+                self.status = if names.is_empty() {
+                    format!(
+                        "no modes defined for the active profile ({})",
+                        profile_name.as_deref().unwrap_or("?")
+                    )
+                } else {
+                    format!("modes: {}", names.join(", "))
+                };
+            }
+            Some(name) => {
+                let Some(profile_name) = &profile_name else {
+                    self.status = "no active profile (set one with /profile)".into();
+                    return;
+                };
+                let Some(profile) = self.app_config.profiles.get(profile_name) else {
+                    // Unreachable: `default_profile` is validated at load.
+                    self.status = "no active profile".into();
+                    return;
+                };
+                if !profile.modes.contains_key(name) {
+                    let mut names: Vec<String> = profile.modes.keys().cloned().collect();
+                    names.sort();
+                    self.status = format!(
+                        "mode '{name}' is not defined under [profiles.{profile_name}.modes] ({})",
+                        Self::list_names("mode", names)
+                    );
+                    return;
+                }
+                self.mode = Some(name.to_string());
+                if let Err(e) = self.apply_session() {
+                    self.status = format!("error: {e}");
+                    return;
+                }
+                self.status = if self.mode_pending() {
+                    format!("mode: {name} (applies to your next message)")
+                } else {
+                    format!("mode: {name}")
+                };
+            }
+        }
+    }
+
+    /// Shift+Tab: cycle to the next mode of the active profile — the
+    /// profile's `default_mode` first, then the remaining modes in sorted
+    /// order. Like `/mode`, the switch is in memory only and rides on the
+    /// user's next message.
+    fn cycle_mode(&mut self) {
+        let Some(profile_name) = &self.profile else {
+            self.status = "no active profile (set one with /profile)".into();
+            return;
+        };
+        let Some(profile) = self.app_config.profiles.get(profile_name) else {
+            self.status = "no active profile".into();
+            return;
+        };
+        if profile.modes.is_empty() {
+            self.status = format!("no modes defined for the active profile ({profile_name})");
+            return;
+        }
+        // Cycle order: the profile's `default_mode` first, then the
+        // remaining modes in sorted order.
+        let mut order: Vec<&String> = Vec::new();
+        if let Some(d) = &profile.default_mode {
+            order.push(d);
+        }
+        let mut rest: Vec<&String> = profile
+            .modes
+            .keys()
+            .filter(|k| Some(*k) != profile.default_mode.as_ref())
+            .collect();
+        rest.sort();
+        order.extend(rest);
+        let next = match self.mode.as_deref() {
+            Some(cur) => order
+                .iter()
+                .position(|n| n.as_str() == cur)
+                .map(|i| order[(i + 1) % order.len()])
+                .unwrap_or(order[0]),
+            None => order[0],
+        };
+        let next = next.to_string();
+        self.mode = Some(next.clone());
+        if let Err(e) = self.apply_session() {
+            self.status = format!("error: {e}");
+            return;
+        }
+        self.status = if self.mode_pending() {
+            format!("mode: {next} (applies to your next message)")
+        } else {
+            format!("mode: {next}")
+        };
     }
 
     /// The conversation as styled lines for the history pane, including the
@@ -376,6 +732,7 @@ impl App {
             let meta = parser::TurnMeta {
                 timestamp: Some(parser::now_timestamp()),
                 tags: vec![("model".into(), self.model.clone())],
+                mode: None,
                 compact: parser::CompactState::None,
                 length_limit_reached: false,
                 content_filtered: false,
@@ -551,12 +908,21 @@ impl App {
                 }
             });
             let mut parts = vec![name.to_string(), format!("model: {}", self.model)];
+            if let Some(p) = &self.provider {
+                parts.push(format!("provider: {p}"));
+            }
+            if let Some(p) = &self.profile {
+                parts.push(format!("profile: {p}"));
+            }
+            if let Some(m) = &self.mode {
+                parts.push(format!("mode: {m}"));
+            }
             if let Some(ctx) = ctx {
                 parts.push(ctx);
             }
             parts.push(state);
             let text = format!(
-                " {} | Enter send · /compact summarize · Alt+Enter newline · PgUp/PgDn scroll · Ctrl+C cancel/quit",
+                " {} | Enter send · /provider /profile /mode switch · Shift+Tab cycle mode · Alt+Enter newline · PgUp/PgDn scroll · Ctrl+C cancel/quit",
                 parts.join(" | ")
             );
             frame.render_widget(
@@ -733,6 +1099,24 @@ async fn event_loop(
             }
         }
 
+        // Queued `/provider <name>`: rewrite the file's frontmatter in
+        // place, then re-resolve the session.
+        if let Some(name) = app.pending_provider.take() {
+            match app.switch_provider(&name) {
+                Ok(()) => app.status = format!("provider: {name}"),
+                Err(e) => app.status = format!("error: {e}"),
+            }
+        }
+
+        // Queued `/profile <name>`: rewrite the file's frontmatter in
+        // place, re-validate the active mode, then re-resolve the session.
+        if let Some(name) = app.pending_profile.take() {
+            match app.switch_profile(&name) {
+                Ok(()) => app.status = format!("profile: {name}"),
+                Err(e) => app.status = format!("error: {e}"),
+            }
+        }
+
         // Queued cancel (Ctrl+C while streaming).
         if app.cancel_requested {
             app.cancel_requested = false;
@@ -893,12 +1277,27 @@ async fn submit(
     content: String,
 ) -> Result<tokio::task::JoinHandle<()>> {
     let ts = parser::now_timestamp();
+    // The mode switch rides on this message (§2.6 of `docs/format.md`):
+    // when the active mode differs from the file's last `mode:` header tag,
+    // the turn carries the tag and the mode's `mode_switch_prompt` (when
+    // set) is prepended inside the user's text. The leading system message
+    // is never rewritten, so the server's KV-cache prefix stays warm.
+    let mode = if app.mode_pending() {
+        app.mode.clone()
+    } else {
+        None
+    };
+    let content = match &mode {
+        Some(_) => llm::mode_switch_content(app.mode_switch_prompt.as_deref(), &content),
+        None => content,
+    };
     let user_turn = parser::Turn {
         role: parser::Role::User,
         content: content.clone(),
         meta: parser::TurnMeta {
             timestamp: Some(ts),
             tags: vec![],
+            mode,
             compact: parser::CompactState::None,
             length_limit_reached: false,
             content_filtered: false,
@@ -916,7 +1315,8 @@ async fn submit(
         .first()
         .filter(|t| t.role == parser::Role::System)
         .map(|t| t.content.as_str());
-    let system_prompt = context::build_system_prompt(&app.path, system_section);
+    let system_prompt =
+        context::build_system_prompt(&app.path, app.profile_system_prompt(), system_section);
 
     let tool_config = app.tool_config.clone();
     let auto_compact = app.context_limit.map(|limit| tools::AutoCompact {
@@ -1068,7 +1468,8 @@ async fn compact(
         .first()
         .filter(|t| t.role == parser::Role::System)
         .map(|t| t.content.as_str());
-    let system_prompt = context::build_system_prompt(&app.path, system_section);
+    let system_prompt =
+        context::build_system_prompt(&app.path, app.profile_system_prompt(), system_section);
     let client = llm::Client::new(app.endpoint.clone(), app.model.clone(), app.api_key.clone())
         .with_max_output_tokens(app.max_output_tokens);
     let tool_config = app.tool_config.clone();

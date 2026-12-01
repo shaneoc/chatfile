@@ -56,6 +56,7 @@ exit code 0
         TurnMeta {
             timestamp: Some("2026-11-22 14:30 +00:00".into()),
             tags: vec![],
+            mode: None,
             compact: CompactState::None,
             length_limit_reached: false,
             content_filtered: false,
@@ -69,6 +70,7 @@ exit code 0
         TurnMeta {
             timestamp: Some("2026-11-22 14:31 +00:00".into()),
             tags: vec![("model".into(), "local-model".into())],
+            mode: None,
             compact: CompactState::None,
             length_limit_reached: false,
             content_filtered: false,
@@ -188,6 +190,7 @@ fn parse_header_tags_without_timestamp_ok() {
                 ("model".into(), "m1".into()),
                 ("endpoint".into(), "local".into()),
             ],
+            mode: None,
             compact: CompactState::None,
             length_limit_reached: false,
             content_filtered: false,
@@ -242,6 +245,7 @@ fn parse_metadata_optional_variants() {
         TurnMeta {
             timestamp: Some("2026-11-22 14:30 +00:00".into()),
             tags: vec![],
+            mode: None,
             compact: CompactState::None,
             length_limit_reached: false,
             content_filtered: false,
@@ -259,6 +263,7 @@ fn parse_metadata_optional_variants() {
                 ("model".into(), "m1".into()),
                 ("endpoint".into(), "local".into())
             ],
+            mode: None,
             compact: CompactState::None,
             length_limit_reached: false,
             content_filtered: false,
@@ -279,6 +284,7 @@ fn parse_metadata_optional_variants() {
                 ("model".into(), "unsloth/Qwen:Q8".into()),
                 ("note".into(), "a: b".into()),
             ],
+            mode: None,
             compact: CompactState::None,
             length_limit_reached: false,
             content_filtered: false,
@@ -409,6 +415,7 @@ fn serialize_canonical_form() {
                 meta: TurnMeta {
                     timestamp: Some("2026-11-22 14:30 +00:00".into()),
                     tags: vec![],
+                    mode: None,
                     compact: CompactState::None,
                     length_limit_reached: false,
                     content_filtered: false,
@@ -813,6 +820,7 @@ fn turn_meta_render() {
     let meta = TurnMeta {
         timestamp: Some("2026-11-22 14:30 +00:00".into()),
         tags: vec![("model".into(), "m".into()), ("flag".into(), String::new())],
+        mode: None,
         compact: CompactState::None,
         length_limit_reached: false,
         content_filtered: false,
@@ -954,6 +962,7 @@ fn thinking_conv(reasoning: &str, answer: &str) -> Conversation {
                 meta: TurnMeta {
                     timestamp: None,
                     tags: vec![("thinking".into(), "true".into())],
+                    mode: None,
                     compact: CompactState::None,
                     length_limit_reached: false,
                     content_filtered: false,
@@ -1218,6 +1227,7 @@ fn tool_turn_fixture(name: &str, id: &str, output: &str) -> Turn {
         meta: TurnMeta {
             timestamp: Some("2026-11-22 14:31 +00:00".into()),
             tags: vec![("tool".into(), name.into()), ("id".into(), id.into())],
+            mode: None,
             compact: CompactState::None,
             length_limit_reached: false,
             content_filtered: false,
@@ -1316,6 +1326,7 @@ fn parse_tool_turn_rejects_malformed() {
         meta: TurnMeta {
             timestamp: None,
             tags: vec![("tool".into(), "bash".into())],
+            mode: None,
             compact: CompactState::None,
             length_limit_reached: false,
             content_filtered: false,
@@ -1341,6 +1352,7 @@ fn parse_tool_turn_rejects_malformed() {
         meta: TurnMeta {
             timestamp: None,
             tags: vec![("tool".into(), "bash".into()), ("id".into(), "c1".into())],
+            mode: None,
             compact: CompactState::None,
             length_limit_reached: false,
             content_filtered: false,
@@ -1572,6 +1584,124 @@ fn frontmatter_max_output_tokens_zero_rejected() {
     assert!(parse(md).is_err());
 }
 
+#[test]
+fn frontmatter_provider_and_profile_round_trip() {
+    // The frontmatter names the conversation's provider and profile; the
+    // names are not validated at parse time (that is the session
+    // resolution's job).
+    let conv =
+        parse("---\nprovider: local\nprofile: dev\nmodel: m\n---\n**User**\n\nhi\n").unwrap();
+    assert_eq!(conv.frontmatter.provider.as_deref(), Some("local"));
+    assert_eq!(conv.frontmatter.profile.as_deref(), Some("dev"));
+
+    // Serialization puts provider/profile before model/endpoint, and the
+    // round trip is lossless.
+    let conv = Conversation {
+        frontmatter: Frontmatter {
+            provider: Some("local".into()),
+            profile: Some("dev".into()),
+            model: Some("m".into()),
+            ..Default::default()
+        },
+        had_frontmatter: true,
+        turns: vec![Turn {
+            role: Role::User,
+            content: "hi".into(),
+            meta: TurnMeta::default(),
+            reasoning: None,
+            tool_calls: Vec::new(),
+        }],
+    };
+    let md = to_markdown(&conv);
+    assert!(
+        md.starts_with("---\nprovider: local\nprofile: dev\nmodel: m\n---\n"),
+        "{md}"
+    );
+    let back = parse(&md).unwrap();
+    assert_eq!(back.frontmatter, conv.frontmatter);
+
+    // Unset names serialize to nothing.
+    let conv = Conversation {
+        had_frontmatter: true,
+        turns: vec![Turn {
+            role: Role::User,
+            content: "hi".into(),
+            meta: TurnMeta::default(),
+            reasoning: None,
+            tool_calls: Vec::new(),
+        }],
+        ..Default::default()
+    };
+    let md = to_markdown(&conv);
+    assert!(!md.contains("provider:"), "{md}");
+    assert!(!md.contains("profile:"), "{md}");
+}
+
+#[test]
+fn mode_tag_parses_on_user_headers() {
+    let conv = parse("**User** | 2026-11-22 14:30 +00:00 | mode: planning\n\nhi\n").unwrap();
+    let meta = &conv.turns[0].meta;
+    // Lifted out of the free-form tags...
+    assert_eq!(meta.mode.as_deref(), Some("planning"));
+    assert!(!meta.tags.iter().any(|(k, _)| k == "mode"));
+    // ...and rendered right after the timestamp.
+    assert_eq!(
+        meta.render().as_deref(),
+        Some("2026-11-22 14:30 +00:00 | mode: planning")
+    );
+}
+
+#[test]
+fn mode_tag_rejected_on_non_user_headers() {
+    for header in ["**Assistant**", "**System**", "**Tool**"] {
+        let md = format!("{header} | mode: planning\n\nhi\n");
+        let err = format!("{:#}", parse(&md).unwrap_err());
+        assert!(
+            err.contains("'mode' metadata is only allowed on **User** headers"),
+            "unexpected error for {header}: {err}"
+        );
+        // The error is line-numbered.
+        assert!(
+            err.contains("line 1"),
+            "unexpected error for {header}: {err}"
+        );
+    }
+}
+
+#[test]
+fn mode_tag_empty_value_rejected() {
+    let md = "**User** | mode:\n\nhi\n";
+    let err = format!("{:#}", parse(md).unwrap_err());
+    assert!(
+        err.contains("'mode' metadata requires a non-empty value"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn last_mode_returns_the_last_tag_in_file_order() {
+    // No tag: `None`.
+    let conv = parse("**User**\n\nhi\n").unwrap();
+    assert_eq!(conv.last_mode(), None);
+
+    // The last tag in file order wins...
+    let conv = parse(
+        "**User** | mode: planning\n\nhi\n\n---\n\
+         **Assistant**\n\nok\n\n---\n\
+         **User** | mode: building\n\ngo\n",
+    )
+    .unwrap();
+    assert_eq!(conv.last_mode(), Some("building"));
+
+    // ...even when an earlier tag exists.
+    let conv = parse(
+        "**User** | mode: building\n\nhi\n\n---\n\
+         **User** | mode: planning\n\ngo\n",
+    )
+    .unwrap();
+    assert_eq!(conv.last_mode(), Some("planning"));
+}
+
 // ---------------------------------------------------------------------------
 // Milestone 3: explicit tool call persistence (`tool_calls: N`)
 // ---------------------------------------------------------------------------
@@ -1596,6 +1726,7 @@ fn assistant_turn_fixture(content: &str, calls: &[AssistantToolCall]) -> Turn {
         meta: TurnMeta {
             timestamp: Some("2026-11-22 14:31 +00:00".into()),
             tags,
+            mode: None,
             compact: CompactState::None,
             length_limit_reached: false,
             content_filtered: false,
@@ -1698,6 +1829,7 @@ fn tool_call_with_thinking_and_content_round_trips() {
                         ("thinking".to_string(), "true".to_string()),
                         ("tool_calls".to_string(), "2".to_string()),
                     ],
+                    mode: None,
                     compact: CompactState::None,
                     length_limit_reached: false,
                     content_filtered: false,
@@ -1742,6 +1874,7 @@ fn tool_call_with_thinking_without_content_round_trips() {
                         ("thinking".to_string(), "true".to_string()),
                         ("tool_calls".to_string(), "1".to_string()),
                     ],
+                    mode: None,
                     compact: CompactState::None,
                     length_limit_reached: false,
                     content_filtered: false,
@@ -1889,6 +2022,7 @@ fn compact_round_trip_with_timestamp() {
         TurnMeta {
             timestamp: Some("2026-11-22 14:30 +00:00".into()),
             tags: vec![],
+            mode: None,
             compact: CompactState::Active,
             length_limit_reached: false,
             content_filtered: false,
@@ -2110,6 +2244,7 @@ fn tokens_round_trip_on_assistant_header() {
         TurnMeta {
             timestamp: Some("2026-11-23 22:42 +00:00".into()),
             tags: vec![("model".into(), "m".into())],
+            mode: None,
             compact: CompactState::None,
             length_limit_reached: false,
             content_filtered: false,
@@ -2565,6 +2700,7 @@ fn tool_turn_body_with_extra_blanks_round_trips() {
                         ("tool".to_string(), "bash".to_string()),
                         ("id".to_string(), "c1".to_string()),
                     ],
+                    mode: None,
                     compact: CompactState::None,
                     length_limit_reached: false,
                     content_filtered: false,

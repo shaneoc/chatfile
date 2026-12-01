@@ -24,6 +24,12 @@ editable by hand, and portable between tools.
   `.git` entry or a `.chatfile/config.toml` project config) and concatenates
   every `AGENTS.md` found along the way into the system prompt, most general
   first.
+- **Profiles & modes** — named assistant personas (a base system prompt plus
+  overridable tools/compaction and nested operational **modes**) configured in
+  `config.toml`; switch provider, profile, or mode in the TUI
+  (`/provider`, `/profile`, `/mode`, Shift+Tab). Mode switches ride on your
+  next message, so the leading system message and the server's KV cache stay
+  warm.
 - **Interactive TUI** — a `ratatui` terminal UI with per-role styling, live
   streaming, cancel (Ctrl+C), and keyboard/mouse-wheel scrolling; `run` mode
   streams the next assistant turn to stdout for scripting (e.g. from Neovim).
@@ -66,6 +72,8 @@ With no configuration, chatfile targets llama.cpp at
 
 ```yaml
 ---
+provider: local      # the conversation's LLM provider (beats `default_provider`)
+profile: dev         # the conversation's assistant profile (beats `default_profile`)
 model: unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF:Q8_0
 endpoint: http://localhost:9000/v1/chat/completions
 scope: folder        # tools operate in the file's directory (default) or the project root
@@ -75,6 +83,10 @@ allow_shell: false   # allow the bash tool (default false)
 ---
 ```
 
+- `provider: <name>` / `profile: <name>` — pick the conversation's LLM
+  provider and assistant profile (config.md §3, §4); each beats the
+  corresponding `default_*` key. The mode is *not* a frontmatter key — it is
+  a `**User**` header tag (format.md §2.6) and the TUI's `/mode` command.
 - `scope: folder` (default) — file tools operate in the conversation file's own
   directory.
 - `scope: vault` — file tools operate in the project root (nearest ancestor
@@ -120,31 +132,53 @@ key is optional, and missing files are skipped:
    first one. A `.chatfile` directory with a `config.toml` designates the
    project root: it bounds the hierarchical `AGENTS.md` walk and the
    `scope: vault` working directory (alongside a `.git` entry).
-4. **Frontmatter** — the `.chat.md` file's own settings override the active
-   profile for the session (`model`, `endpoint`, `max_output_tokens`, plus
-   the per-conversation `tools`/`scope`/`network`/`allow_shell` switches).
+4. **Frontmatter** — the `.chat.md` file selects its **provider** and
+   **profile** (`provider:`, `profile:`) and overrides the resolved provider
+   for the session (`model`, `endpoint`, `max_output_tokens`, plus the
+   per-conversation `tools`/`scope`/`network`/`allow_shell` switches). It does
+   not select a mode — the mode is a `**User**` header tag (format.md §2.6)
+   and the TUI's `/mode` command.
 
 Each file may name any subset of the keys; unnamed keys keep the value from
-the layer below, and missing files are skipped. A file that exists but is not
-valid TOML is a hard error. Every field in the schema below is optional:
+the layer below, and missing files are skipped. Providers and profiles (and a
+profile's nested modes) merge **by name and field by field** across layers, so
+a profile can be assembled piece by piece. A file that exists but is not valid
+TOML is a hard error. Every field in the schema below is optional:
 
 ```toml
-# The profile used unless the frontmatter overrides model/endpoint.
-default_profile = "local"
+# The default LLM provider and assistant profile (the frontmatter can override
+# both per conversation).
+default_provider = "local"
+default_profile = "dev"
 
-[profiles.local]
+# --- Named LLM providers (endpoints + models) -------------------------------
+
+[providers.local]
 endpoint = "http://localhost:9000/v1/chat/completions"
 model = "qwen"
-api_key_env = "MY_KEY"           # name of the env var holding the key (never the key itself)
+# api_key_env = "MY_KEY"         # name of the env var holding the key (never the key itself)
 scope = "vault"                  # default tool scope: "folder" (default) or "vault"
-tools = ["read_file", "bash"]    # optional allow-list of built-in tools
+tools = ["read_file", "bash"]    # tier-1 allow-list of built-in tools
 context_limit = 262144           # model context window in tokens; enables the TUI's ctx meter
 auto_compact_percent = 80        # stage automatic compaction at this % of context_limit (default 80)
 compact_activate_percent = 92    # activate the staged compaction at this % (default 92; must exceed the above)
+system_prompt = "Be concise."    # tier-2 system prompt (a profile's system_prompt overrides it)
 
-[profiles.cloud]
+[providers.cloud]
 endpoint = "https://api.example.com/v1/chat/completions"
 model = "gpt-x"
+api_key_env = "MY_API_KEY"
+
+# --- Named assistant profiles (personas + nested operational modes) ---------
+
+[profiles.dev]
+system_prompt = "You are a careful senior engineer."  # tier-1 system prompt
+default_mode = "planning"                             # the mode new files start in
+tools = ["read_file", "search_files", "bash"]         # tier-2 allow-list override
+
+[profiles.dev.modes.planning]
+mode_switch_prompt = "Switch to PLANNING mode: design only; do not write or run code."
+tools = ["read_file", "search_files"]                 # tier-3 (highest) override
 
 [sandbox]
 bwrap_path = "bwrap"             # path to the bwrap binary (bare names use PATH)
@@ -158,10 +192,6 @@ extra_args = []                  # raw bwrap flags appended last
 
 [tui]
 mouse = true                     # capture mouse events (scroll wheel scrolls the history)
-
-[prompts]
-compact = """Summarize in three bullets.
-Keep it short."""
 ```
 
 The complete specification — every `config.toml` key with its type, default,
@@ -170,17 +200,44 @@ the full error catalog — lives in [docs/config.md](docs/config.md).
 
 ### LLM resolution precedence
 
-`.chat.md` frontmatter > the active profile (`default_profile`, as merged
-from the system, user, and project config layers) > built-in defaults
-(llama.cpp at `http://localhost:9000/v1/chat/completions`, model
-`local-model`). The API key resolves from the active profile's `api_key_env`
-variable (unset or empty variable → no key). A profile's `tools` allow-list
-and `scope` apply to conversations that do not override them in frontmatter;
-`fetch_url` and `bash` still require the frontmatter's
-`network`/`allow_shell` flags.
+**Endpoint / model / API key:** `.chat.md` frontmatter > the active provider
+(frontmatter `provider:`, else `default_provider`, as merged from the system,
+user, and project config layers) > built-in defaults (llama.cpp at
+`http://localhost:9000/v1/chat/completions`, model `local-model`). The API key
+resolves from the active provider's `api_key_env` variable (unset or empty
+variable → no key).
+
+**System prompt (the single leading system message):** the active profile's
+`system_prompt`, else the provider's, else the top-level `system_prompt` —
+then the hierarchical `AGENTS.md` context, then the file's `**System**`
+section, blank-line-joined. A mode can never change it.
+
+**Tool allow-list:** active mode → profile → provider (unset → all built-in
+tools); `fetch_url` and `bash` still require the frontmatter's
+`network`/`allow_shell` flags, and `tools: false` disables everything.
+
+**Compaction prompt:** active mode → profile → provider → top-level
+`compaction_prompt` → the built-in instruction.
 
 The `[tui] mouse` setting (default `true`) can be overridden per invocation
 with `chatfile --mouse <file>` or `chatfile --mouse=false <file>`.
+
+### Profiles, modes, and the TUI session
+
+A **profile** is a persona (base `system_prompt`, overridable `tools` /
+`compaction_prompt`, and nested **modes**). A **mode** is a mid-conversation
+state that can further override `tools` / `compaction_prompt` and carries the
+text prepended to your message when you switch into it. In the TUI:
+
+- The status bar shows `provider`, `profile`, and `mode` (when set).
+- `/provider [name]` and `/profile [name]` switch in place, rewriting the
+  file's frontmatter so the choice survives reopening; `/mode [name]` and
+  **Shift+Tab** (which cycles the profile's modes, `default_mode` first)
+  switch in memory only.
+- A mode switch is **pending** until you send a message: that message carries
+  the `mode: <name>` header tag with the mode's `mode_switch_prompt` (when
+  set) prepended inside the text — a KV-cache-safe switch that never rewrites
+  the leading system message (format.md §2.6).
 
 ### Context meter and automatic compaction
 
