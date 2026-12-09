@@ -1,5 +1,10 @@
 # chatfile
 
+> **Important:** `chatfile` is under active early development and is not
+> currently usable by third parties. At this stage, the repository is best
+> suited for reading the code and documentation in order to follow development
+> progress.
+
 Plain-text LLM conversations as Markdown files, with an interactive terminal UI
 and a bubblewrap-sandboxed tool-calling agent — for local models (llama.cpp and
 friends) and any OpenAI-compatible endpoint.
@@ -8,12 +13,6 @@ Every conversation is a single `.chat.md` file: YAML frontmatter plus turns
 delimited by `---` boundaries (`**User**`, `**Assistant**`, `**Tool**`).
 Because the format is plain Markdown, conversations are diffable in git,
 editable by hand, and portable between tools.
-
-> **Early development (`v0.1.0`):** `chatfile` is under active early
-> development. While the core TUI, conversation engine, and
-> bubblewrap-sandboxed tools work today, the `.chat.md` file format, YAML
-> frontmatter options, CLI flags, and Rust library API may still change before
-> `1.0.0`.
 
 ## Features
 
@@ -284,5 +283,8 @@ GitHub Issues are very welcome.
 
 ## License
 
-Dual-licensed under the MIT License or the Apache License, Version 2.0 — see
-[LICENSE-MIT](LICENSE-MIT) and [LICENSE-APACHE](LICENSE-APACHE).
+chatfile is dual-licensed: you may use it under the terms of either the
+[MIT License](LICENSE-MIT) or the [Apache License, Version 2.0](LICENSE-APACHE)
+at your option.
+
+Copyright (c) 2026 Shane O'Connell.
